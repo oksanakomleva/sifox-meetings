@@ -5,9 +5,9 @@ import logging
 import asyncio
 import hashlib
 import secrets
-from datetime import datetime
+from datetime import datetime, timedelta
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, StrictInt
 from uuid import UUID
 from typing import Annotated
@@ -157,15 +157,35 @@ async def list_known_tags(user: CurrentUser):
 @router.get("")
 async def list_meetings(
     user: CurrentUser,
-    limit: int = 20,
-    offset: int = 0,
+    limit: int = Query(default=20, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    q: str = Query(default="", max_length=120),
+    start_from: datetime | None = None,
+    start_to: datetime | None = None,
 ):
     """The caller's OWN meetings ("Мои встречи"). Admins see all meetings via the
     separate /api/admin/meetings page, not here."""
     meetings = await models.get_meetings_for_user(
-        user["user_id"], limit=limit, offset=offset
+        user["user_id"], limit=limit + 1, offset=offset,
+        search=q.strip(), start_from=start_from, start_to=start_to,
     )
-    return {"meetings": meetings, "limit": limit, "offset": offset}
+    return {"meetings": meetings[:limit], "has_more": len(meetings) > limit,
+            "limit": limit, "offset": offset}
+
+
+@router.get("/completed-dates")
+async def completed_meeting_dates(
+    user: CurrentUser, start_from: datetime, start_to: datetime,
+):
+    """Meeting timestamps in one calendar month, scoped to this user's access."""
+    if (start_from.utcoffset() is None or start_to.utcoffset() is None
+            or not start_from < start_to
+            or start_to - start_from > timedelta(days=32)):
+        raise HTTPException(400, "Invalid calendar date range")
+    dates = await models.get_completed_meeting_starts_for_user(
+        user["user_id"], start_from, start_to,
+    )
+    return {"dates": dates}
 
 
 class ManualMeetingRequest(BaseModel):
