@@ -6,8 +6,9 @@ import re
 import sys
 import time
 import uuid
+from datetime import datetime, timedelta
 from pathlib import Path
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from typing import Annotated, Literal
@@ -160,9 +161,33 @@ async def trigger_sync(admin: AdminUser):
 # ── Meetings ──────────────────────────────────────────────────────────────────
 
 @router.get("/meetings")
-async def list_all_meetings(admin: AdminUser, limit: int = 100, offset: int = 0):
-    meetings = await models.get_all_meetings(limit=limit, offset=offset)
-    return {"meetings": meetings}
+async def list_all_meetings(
+    admin: AdminUser,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    q: str = Query(default="", max_length=120),
+    start_from: datetime | None = None,
+    start_to: datetime | None = None,
+    completed_only: bool = False,
+):
+    meetings = await models.get_all_meetings(
+        limit=limit + 1, offset=offset, search=q.strip(),
+        start_from=start_from, start_to=start_to,
+        completed_only=completed_only,
+    )
+    return {"meetings": meetings[:limit], "has_more": len(meetings) > limit}
+
+
+@router.get("/meetings/completed-dates")
+async def all_completed_meeting_dates(
+    admin: AdminUser, start_from: datetime, start_to: datetime,
+):
+    if (start_from.utcoffset() is None or start_to.utcoffset() is None
+            or not start_from < start_to
+            or start_to - start_from > timedelta(days=32)):
+        raise HTTPException(400, "Invalid calendar date range")
+    dates = await models.get_all_completed_meeting_starts(start_from, start_to)
+    return {"dates": dates}
 
 
 def _zoom_debug_folder(meeting_id: str) -> Path:

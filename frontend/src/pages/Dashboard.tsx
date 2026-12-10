@@ -3,7 +3,7 @@ import { useSearchParams } from 'react-router-dom'
 import { api } from '../api/client'
 import { useAuth } from '../hooks/useAuth'
 import ChatWidget from '../components/ChatWidget'
-import type { ChatMessage } from '../types'
+import type { Calendar, ChatMessage } from '../types'
 
 export default function Dashboard() {
   const { user } = useAuth()
@@ -17,6 +17,8 @@ export default function Dashboard() {
   const [calendarJustConnected, setCalendarJustConnected] = useState(false)
   const [calendarNeedsSelection, setCalendarNeedsSelection] = useState(false)
   const [calendarError, setCalendarError] = useState<string | null>(null)
+  const [myCalendars, setMyCalendars] = useState<Calendar[]>([])
+  const [calendarSavingId, setCalendarSavingId] = useState<number | null>(null)
   const [gitlabNotice, setGitlabNotice] = useState<{ ok: boolean; text: string } | null>(null)
   const [gitlabStatus, setGitlabStatus] = useState<{ enabled: boolean; direct_login: boolean; all_users: boolean; can_link: boolean; linked: boolean } | null>(null)
   const [gitlabEmailCheck, setGitlabEmailCheck] = useState<{
@@ -65,7 +67,14 @@ export default function Dashboard() {
       .finally(() => setLoadingChat(false))
 
     api.meetings.calendarStatus()
-      .then(s => setCalStatus(s))
+      .then(s => {
+        setCalStatus(s)
+        if (s.connected) {
+          api.meetings.myCalendars()
+            .then(r => setMyCalendars(r.calendars))
+            .catch(() => setCalendarError('Не удалось загрузить список календарей. Обновите страницу.'))
+        }
+      })
       .catch(() => {})
     api.auth.gitlabStatus()
       .then(status => {
@@ -101,6 +110,41 @@ export default function Dashboard() {
         {calStatus?.connected && calStatus.google_account_email && (
           <div role="status" style={{ color: 'var(--color-text-secondary)' }}>
             Google Calendar подключён: {calStatus.google_account_email}. Этот адрес не меняет вашу учётную запись Sifox.
+          </div>
+        )}
+
+        {calStatus?.connected && !user?.is_admin && (
+          <div className="card" style={{ padding: 'var(--space-5)' }}>
+            <h2 style={{ marginTop: 0 }}>Мои календари</h2>
+            <p style={{ color: 'var(--color-text-secondary)' }}>
+              Выберите, из каких календарей добавлять встречи. Бот записывает только встречи из включённых календарей.
+            </p>
+            {myCalendars.length === 0 && <p>Календари пока не найдены. Обновите страницу чуть позже.</p>}
+            {myCalendars.map(cal => (
+              <label key={cal.id} style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-3)', marginBottom: 'var(--space-3)' }}>
+                <input
+                  type="checkbox"
+                  checked={cal.record_enabled}
+                  disabled={calendarSavingId !== null}
+                  onChange={async e => {
+                    const enabled = e.target.checked
+                    setCalendarSavingId(cal.id)
+                    setCalendarError(null)
+                    try {
+                      await api.meetings.setMyCalendarEnabled(cal.id, enabled)
+                      setMyCalendars(previous => previous.map(item => item.id === cal.id ? { ...item, record_enabled: enabled } : item))
+                      const status = await api.meetings.calendarStatus()
+                      setCalStatus(status)
+                    } catch {
+                      setCalendarError('Не удалось изменить календарь. Попробуйте ещё раз.')
+                    } finally {
+                      setCalendarSavingId(null)
+                    }
+                  }}
+                />
+                {cal.name}{cal.is_primary ? ' (основной)' : ''}
+              </label>
+            ))}
           </div>
         )}
 
@@ -172,7 +216,7 @@ export default function Dashboard() {
               </div>
               <div style={{ fontSize: 'var(--font-size-sm)', color: '#166534', lineHeight: 'var(--line-height-relaxed)' }}>
                 {calendarNeedsSelection
-                  ? 'Подключён другой Google-аккаунт. Его календари пока не включены для записи — сначала выберите нужный календарь в настройках.'
+                  ? 'Подключён другой Google-аккаунт. Его календари пока не включены для записи — выберите нужный в блоке «Мои календари» выше.'
                   : 'Ваш основной календарь включён для записи. Бот автоматически присоединится к встречам и после каждой встречи подготовит транскрипт и протокол.'}
               </div>
             </div>

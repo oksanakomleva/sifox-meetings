@@ -465,6 +465,21 @@ async def set_calendar_record_enabled(calendar_id: int, enabled: bool) -> None:
         )
 
 
+async def set_own_calendar_record_enabled(user_id: int, calendar_id: int, enabled: bool) -> bool:
+    """Let a user select only calendars discovered from their own OAuth account."""
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """UPDATE calendars
+               SET is_managed = CASE WHEN $3 THEN TRUE ELSE is_managed END,
+                   record_enabled = $3
+               WHERE id = $2 AND owner_user_id = $1
+               RETURNING id""",
+            user_id, calendar_id, enabled,
+        )
+    return row is not None
+
+
 async def set_calendar_managed(calendar_id: int, managed: bool) -> bool:
     """Only change Sifox tracking; never delete Google calendars or recordings."""
     pool = await get_pool()
@@ -1263,10 +1278,31 @@ async def reconcile_disappeared_events(user_id: int, live_event_ids: list[str]) 
     return int(result.split()[-1])
 
 
+_USER_DONE_MEETING_ACCESS = """
+    EXISTS (
+        SELECT 1 FROM meeting_participants mp
+        WHERE mp.meeting_id = m.id AND mp.user_id = $1
+    )
+    OR EXISTS (
+        SELECT 1 FROM calendar_meeting_links cml
+        WHERE cml.meeting_id = m.id AND $2 = ANY(cml.attendee_emails)
+    )
+    OR EXISTS (
+        SELECT 1 FROM meeting_access_grants g
+        WHERE g.meeting_id = m.id AND g.user_id = $1
+    )
+    OR m.recorder_user_id = $1
+    OR m.visible_to_all = TRUE
+"""
+
+
 async def get_meetings_for_user(
     user_id: int,
     limit: int = 50,
     offset: int = 0,
+    search: str = "",
+    start_from: datetime | None = None,
+    start_to: datetime | None = None,
 ) -> list[dict]:
     """
     Return meetings where:
@@ -1281,43 +1317,48 @@ async def get_meetings_for_user(
     email = user["email"]
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            """
+            f"""
             SELECT DISTINCT m.id, m.title, m.start_time, m.end_time,
                    m.status, m.summary, m.tags, m.topic, m.meeting_type,
                    m.audio_path, m.audio_size, m.created_at
             FROM meetings m
             WHERE m.status = 'done'
-              AND (
-                -- participant matched to user account
-                EXISTS (
-                    SELECT 1 FROM meeting_participants mp
-                    WHERE mp.meeting_id = m.id AND mp.user_id = $1
-                )
-                OR
-                -- attendee email in calendar event
-                EXISTS (
-                    SELECT 1 FROM calendar_meeting_links cml
-                    WHERE cml.meeting_id = m.id AND $2 = ANY(cml.attendee_emails)
-                )
-                OR
-                -- explicit access grant
-                EXISTS (
-                    SELECT 1 FROM meeting_access_grants g
-                    WHERE g.meeting_id = m.id AND g.user_id = $1
-                )
-                OR
-                -- the user who recorded/uploaded it (e.g. browser extension)
-                m.recorder_user_id = $1
-                OR
-                -- shared with everyone (company-wide / uploaded recording)
-                m.visible_to_all = TRUE
-              )
-            ORDER BY m.start_time DESC
+              AND ({_USER_DONE_MEETING_ACCESS})
+              AND ($5::text = '' OR
+                   strpos(lower(coalesce(m.title, '')), lower($5)) > 0 OR
+                   strpos(lower(coalesce(m.topic, '')), lower($5)) > 0 OR
+                   strpos(lower(coalesce(m.summary, '')), lower($5)) > 0 OR
+                   strpos(lower(coalesce(m.transcript, '')), lower($5)) > 0 OR
+                   strpos(lower(coalesce(array_to_string(m.tags, ' '), '')), lower($5)) > 0)
+              AND ($6::timestamptz IS NULL OR m.start_time >= $6)
+              AND ($7::timestamptz IS NULL OR m.start_time < $7)
+            ORDER BY m.start_time DESC NULLS LAST, m.id DESC
             LIMIT $3 OFFSET $4
             """,
-            user_id, email, limit, offset,
+            user_id, email, limit, offset, search, start_from, start_to,
         )
     return [dict(r) for r in rows]
+
+
+async def get_completed_meeting_starts_for_user(
+    user_id: int, start_from: datetime, start_to: datetime,
+) -> list[datetime]:
+    """Dates for calendar markers, under the same access rules as the list."""
+    user = await get_user_by_id(user_id)
+    if not user:
+        return []
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            f"""
+            SELECT m.start_time FROM meetings m
+            WHERE m.status = 'done'
+              AND m.start_time >= $3 AND m.start_time < $4
+              AND ({_USER_DONE_MEETING_ACCESS})
+            """,
+            user_id, user["email"], start_from, start_to,
+        )
+    return [r["start_time"] for r in rows]
 
 
 async def user_can_access_meeting(user_id: int, email: str, meeting_id: str) -> bool:
@@ -1394,7 +1435,14 @@ async def get_user_uploaded_audio_bytes(user_id: int) -> int:
         ))
 
 
-async def get_all_meetings(limit: int = 100, offset: int = 0) -> list[dict]:
+async def get_all_meetings(
+    limit: int = 100,
+    offset: int = 0,
+    search: str = "",
+    start_from: datetime | None = None,
+    start_to: datetime | None = None,
+    completed_only: bool = False,
+) -> list[dict]:
     """Admin: all meetings."""
     pool = await get_pool()
     async with pool.acquire() as conn:
@@ -1404,13 +1452,39 @@ async def get_all_meetings(limit: int = 100, offset: int = 0) -> list[dict]:
                    meeting_type, audio_path, audio_size, error_message, created_at,
                    char_length(transcript) AS transcript_length,
                    transcription_diagnostics
-            FROM meetings
-            ORDER BY start_time DESC NULLS LAST
+            FROM meetings m
+            WHERE ($6::boolean = FALSE OR m.status IN ('done', 'error', 'no_show'))
+              AND ($3::text = '' OR
+                   strpos(lower(coalesce(m.title, '')), lower($3)) > 0 OR
+                   strpos(lower(coalesce(m.topic, '')), lower($3)) > 0 OR
+                   strpos(lower(coalesce(m.summary, '')), lower($3)) > 0 OR
+                   strpos(lower(coalesce(m.transcript, '')), lower($3)) > 0 OR
+                   strpos(lower(coalesce(array_to_string(m.tags, ' '), '')), lower($3)) > 0)
+              AND ($4::timestamptz IS NULL OR m.start_time >= $4)
+              AND ($5::timestamptz IS NULL OR m.start_time < $5)
+            ORDER BY m.start_time DESC NULLS LAST, m.id DESC
             LIMIT $1 OFFSET $2
             """,
-            limit, offset,
+            limit, offset, search, start_from, start_to, completed_only,
         )
     return [dict(r) for r in rows]
+
+
+async def get_all_completed_meeting_starts(
+    start_from: datetime, start_to: datetime,
+) -> list[datetime]:
+    """Admin calendar markers include completed, errored and no-show meetings."""
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT start_time FROM meetings
+            WHERE status IN ('done', 'error', 'no_show')
+              AND start_time >= $1 AND start_time < $2
+            """,
+            start_from, start_to,
+        )
+    return [r["start_time"] for r in rows]
 
 
 async def get_recent_meetings_with_transcripts(

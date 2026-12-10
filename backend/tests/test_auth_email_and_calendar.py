@@ -40,7 +40,7 @@ def _calendar_result(email="other@gmail.com", subject="calendar-google-1"):
 def test_calendar_can_use_a_different_verified_google_account(monkeypatch):
     monkeypatch.setattr(auth.config, "APP_ENV", "production")
     monkeypatch.setattr(auth.models, "get_session", AsyncMock(return_value={
-        "user_id": 7, "email": "person@sifox.com", "is_active": True,
+        "user_id": 7, "email": "person@sifox.ru", "is_active": True,
     }), raising=False)
     monkeypatch.setattr(auth.models, "get_google_token", AsyncMock(return_value=None), raising=False)
     save = AsyncMock()
@@ -85,6 +85,38 @@ def test_staging_calendar_pilot_rejects_non_test_google_account(monkeypatch):
     result = asyncio.run(auth._process_callback(_calendar_result(), None, "web-session"))
     assert "calendar_error=account_not_allowed" in result.headers["location"]
     save.assert_not_awaited()
+
+
+def test_staging_ru_user_can_connect_only_the_dedicated_test_calendar(monkeypatch):
+    monkeypatch.setattr(auth.config, "APP_ENV", "staging")
+    monkeypatch.setattr(auth.config, "STAGING_CALENDAR_TEST_EMAIL", "calendar-test@gmail.com")
+    monkeypatch.setattr(auth.models, "get_session", AsyncMock(return_value={
+        "user_id": 7, "email": "person@sifox.ru", "is_active": True,
+    }), raising=False)
+    monkeypatch.setattr(auth.models, "get_google_token", AsyncMock(return_value=None), raising=False)
+    save = AsyncMock()
+    monkeypatch.setattr(auth.models, "save_google_token", save, raising=False)
+    from services import calendar_sync
+    monkeypatch.setattr(calendar_sync, "sync_user_calendars", AsyncMock())
+    monkeypatch.setattr(calendar_sync, "sync_user_events", AsyncMock())
+    monkeypatch.setattr(auth.models, "auto_enable_primary_calendar", AsyncMock(), raising=False)
+    result = asyncio.run(auth._process_callback(
+        _calendar_result(email="calendar-test@gmail.com"), None, "web-session"
+    ))
+    assert "calendar_connected=1&calendar_requires_selection=1" in result.headers["location"]
+    save.assert_awaited_once()
+    auth.models.auto_enable_primary_calendar.assert_not_awaited()
+
+
+def test_staging_ru_user_can_start_calendar_consent_without_admin(monkeypatch):
+    monkeypatch.setattr(auth.config, "APP_ENV", "staging")
+    monkeypatch.setattr(auth.config, "STAGING_CALENDAR_TEST_EMAIL", "calendar-test@gmail.com")
+    monkeypatch.setattr(auth.models, "get_session", AsyncMock(return_value={
+        "user_id": 7, "email": "person@sifox.ru", "is_active": True, "is_admin": False,
+    }), raising=False)
+    monkeypatch.setattr(auth.google_oauth, "get_calendar_url", lambda *args, **kwargs: "https://accounts.google.com/test")
+    result = asyncio.run(auth.connect_calendar(session_token="web-session"))
+    assert result.headers["location"] == "https://accounts.google.com/test"
 
 
 def test_calendar_rejects_other_web_session_and_unverified_email(monkeypatch):

@@ -14,7 +14,8 @@ export default function AdminMeetings() {
         title="Все встречи"
         subtitle="Все встречи в системе"
         admin
-        fetchDone={() => api.admin.allMeetings(200).then(r => r.meetings)}
+        fetchDone={(limit, offset, filters) => api.admin.allMeetings(limit, offset, filters, true)}
+        fetchDoneDates={(startFrom, startTo) => api.admin.completedDates(startFrom, startTo).then(r => r.dates)}
         fetchUpcoming={() => api.admin.upcoming().then(r => r.meetings)}
         onSetAssistantEnabled={(id, enabled) => api.admin.setMeetingAssistantEnabled(id, enabled)}
         onSetPublicInfoEnabled={(id, enabled) => api.admin.setMeetingPublicInfoEnabled(id, enabled)}

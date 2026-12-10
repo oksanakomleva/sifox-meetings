@@ -1,5 +1,6 @@
-import { useEffect, useState, useMemo, type ReactNode } from 'react'
+import { useEffect, useState, useMemo, useRef, type ReactNode } from 'react'
 import { useNavigate } from 'react-router-dom'
+import type { MeetingListFilters, MeetingListPage } from '../api/client'
 import StatusBadge from './StatusBadge'
 import ManualRecordingModal from './ManualRecordingModal'
 import type { Meeting } from '../types'
@@ -18,15 +19,18 @@ const fmtTime = (iso: string | null) => {
 }
 const isoDay = (iso: string | null) => {
   if (!iso) return ''
-  return new Date(iso).toISOString().slice(0, 10)
+  const date = new Date(iso)
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
 }
 
 // ── Mini Calendar ─────────────────────────────────────────────────────────────
 
 interface CalendarProps {
-  meetings: Meeting[]
+  meetings?: Meeting[]
+  meetingDates?: string[]
   onSelectDay: (day: string | null) => void
   selectedDay: string | null
+  onMonthChange?: (year: number, month: number) => void
 }
 
 const WEEKDAYS = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс']
@@ -35,16 +39,20 @@ const MONTHS_RU = [
   'Июль','Август','Сентябрь','Октябрь','Ноябрь','Декабрь',
 ]
 
-function MiniCalendar({ meetings, onSelectDay, selectedDay }: CalendarProps) {
+function MiniCalendar({ meetings = [], meetingDates, onSelectDay, selectedDay, onMonthChange }: CalendarProps) {
   const today = new Date()
-  const [year, setYear] = useState(today.getFullYear())
-  const [month, setMonth] = useState(today.getMonth())
+  const initialDay = selectedDay ? new Date(selectedDay + 'T12:00:00') : today
+  const [year, setYear] = useState(initialDay.getFullYear())
+  const [month, setMonth] = useState(initialDay.getMonth())
+
+  useEffect(() => { onMonthChange?.(year, month) /* eslint-disable-line react-hooks/exhaustive-deps */ }, [year, month])
 
   const meetingDays = useMemo(() => {
     const days = new Set<string>()
-    meetings.forEach(m => { if (m.start_time) days.add(isoDay(m.start_time)) })
+    if (meetingDates) meetingDates.forEach(day => days.add(day))
+    else meetings.forEach(m => { if (m.start_time) days.add(isoDay(m.start_time)) })
     return days
-  }, [meetings])
+  }, [meetings, meetingDates])
 
   const prevMonth = () => {
     if (month === 0) { setYear(y => y - 1); setMonth(11) }
@@ -66,7 +74,7 @@ function MiniCalendar({ meetings, onSelectDay, selectedDay }: CalendarProps) {
   ]
   while (cells.length % 7 !== 0) cells.push(null)
 
-  const todayStr = today.toISOString().slice(0, 10)
+  const todayStr = isoDay(today.toISOString())
 
   return (
     <div className="card" style={{ padding: 'var(--space-5)' }}>
@@ -103,8 +111,8 @@ function MiniCalendar({ meetings, onSelectDay, selectedDay }: CalendarProps) {
                 fontWeight: isToday ? 700 : 400,
                 color: 'var(--color-text)',
                 fontSize: 'var(--font-size-sm)',
-                cursor: hasMeeting ? 'pointer' : 'default',
-                opacity: hasMeeting ? 1 : 0.45,
+                cursor: 'pointer',
+                opacity: hasMeeting ? 1 : 0.6,
               }}
             >
               {day}
@@ -128,7 +136,8 @@ function MiniCalendar({ meetings, onSelectDay, selectedDay }: CalendarProps) {
 interface Props {
   title: string
   subtitle: string
-  fetchDone: () => Promise<Meeting[]>
+  fetchDone: (limit: number, offset: number, filters: MeetingListFilters) => Promise<MeetingListPage>
+  fetchDoneDates: (startFrom: string, startTo: string) => Promise<string[]>
   fetchUpcoming: () => Promise<Meeting[]>
   admin?: boolean
   onSetAssistantEnabled?: (meetingId: string, enabled: boolean) => Promise<unknown>
@@ -142,6 +151,7 @@ export default function MeetingsView({
   title,
   subtitle,
   fetchDone,
+  fetchDoneDates,
   fetchUpcoming,
   admin,
   onSetAssistantEnabled,
@@ -152,32 +162,89 @@ export default function MeetingsView({
 }: Props) {
   const [tab, setTab] = useState<'done' | 'upcoming'>('done')
   const [doneMeetings, setDoneMeetings] = useState<Meeting[]>([])
+  const [doneHasMore, setDoneHasMore] = useState(false)
+  const [doneLoading, setDoneLoading] = useState(true)
+  const [doneMoreLoading, setDoneMoreLoading] = useState(false)
+  const [doneDay, setDoneDay] = useState<string | null>(null)
+  const [doneCalendarOpen, setDoneCalendarOpen] = useState(false)
+  const [doneCalendarDates, setDoneCalendarDates] = useState<string[]>([])
   const [upcomingMeetings, setUpcomingMeetings] = useState<Meeting[]>([])
+  const [upcomingLoading, setUpcomingLoading] = useState(true)
   const [search, setSearch] = useState('')
   const [selectedTags, setSelectedTags] = useState<string[]>([])
   const [tagFilterOpen, setTagFilterOpen] = useState(false)
   const [manualOpen, setManualOpen] = useState(false)
   const [selectedDay, setSelectedDay] = useState<string | null>(null)
-  const [loading, setLoading] = useState(true)
+  const [reloadVersion, setReloadVersion] = useState(0)
+  const doneRequestId = useRef(0)
+  const datesRequestId = useRef(0)
   const [error, setError] = useState('')
   const [assistantBusy, setAssistantBusy] = useState<string | null>(null)
   const navigate = useNavigate()
 
-  // Admin sees finished, errored AND no-show meetings (so they stay visible);
-  // regular users only see completed ones.
-  const doneStatuses = admin ? ['done', 'error', 'no_show'] : ['done']
-
-  const load = () => {
-    setLoading(true)
-    Promise.all([fetchDone(), fetchUpcoming()])
-      .then(([done, up]) => {
-        setDoneMeetings(done.filter(m => doneStatuses.includes(m.status)))
-        setUpcomingMeetings(up)
-      })
-      .catch(e => setError(e.message))
-      .finally(() => setLoading(false))
+  const pageSize = admin ? 200 : 100
+  const doneFilters = (): MeetingListFilters => {
+    const filters: MeetingListFilters = { q: search.trim() }
+    if (doneDay) {
+      const [year, month, day] = doneDay.split('-').map(Number)
+      filters.start_from = new Date(year, month - 1, day).toISOString()
+      filters.start_to = new Date(year, month - 1, day + 1).toISOString()
+    }
+    return filters
   }
-  useEffect(() => { load() /* eslint-disable-line */ }, [])
+
+  const load = () => setReloadVersion(version => version + 1)
+
+  useEffect(() => {
+    const requestId = ++doneRequestId.current
+    setDoneLoading(true)
+    setDoneMoreLoading(false)
+    setError('')
+    const timer = window.setTimeout(() => {
+      fetchDone(pageSize, 0, doneFilters())
+        .then(page => {
+          if (requestId !== doneRequestId.current) return
+          setDoneMeetings(page.meetings)
+          setDoneHasMore(page.has_more)
+        })
+        .catch(e => { if (requestId === doneRequestId.current) setError(e.message) })
+        .finally(() => { if (requestId === doneRequestId.current) setDoneLoading(false) })
+    }, search ? 300 : 0)
+    return () => window.clearTimeout(timer)
+    // fetchDone is supplied by the page; changes to filters/reload drive requests.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [search, doneDay, reloadVersion])
+
+  useEffect(() => {
+    setUpcomingLoading(true)
+    fetchUpcoming().then(setUpcomingMeetings).catch(e => setError(e.message))
+      .finally(() => setUpcomingLoading(false))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reloadVersion])
+
+  const loadMoreDone = async () => {
+    if (!doneHasMore || doneMoreLoading || doneLoading) return
+    const requestId = doneRequestId.current
+    setDoneMoreLoading(true)
+    try {
+      const page = await fetchDone(pageSize, doneMeetings.length, doneFilters())
+      if (requestId !== doneRequestId.current) return
+      setDoneMeetings(previous => [...previous, ...page.meetings])
+      setDoneHasMore(page.has_more)
+    } catch (e) {
+      if (requestId === doneRequestId.current) setError(e instanceof Error ? e.message : 'Не удалось загрузить встречи')
+    } finally {
+      if (requestId === doneRequestId.current) setDoneMoreLoading(false)
+    }
+  }
+
+  const loadDoneCalendarMonth = (year: number, month: number) => {
+    const requestId = ++datesRequestId.current
+    setDoneCalendarDates([])
+    fetchDoneDates(new Date(year, month, 1).toISOString(), new Date(year, month + 1, 1).toISOString())
+      .then(dates => { if (requestId === datesRequestId.current) setDoneCalendarDates(dates.map(isoDay)) })
+      .catch(e => { if (requestId === datesRequestId.current) setError(e.message) })
+  }
 
   const handleReanalyze = async (id: string) => {
     if (!onReanalyze) return
@@ -249,18 +316,11 @@ export default function MeetingsView({
     setSelectedTags(prev => (prev.includes(t) ? prev.filter(x => x !== t) : [...prev, t]))
 
   const filteredDone = useMemo(() => {
-    const q = search.trim().toLowerCase()
     return doneMeetings.filter(m => {
-      const matchesSearch = !q || (
-        (m.topic ?? '').toLowerCase().includes(q) ||
-        (m.title ?? '').toLowerCase().includes(q) ||
-        (m.tags ?? []).some(t => t.toLowerCase().includes(q)) ||
-        (m.summary ?? '').toLowerCase().includes(q)
-      )
       const matchesTags = selectedTags.length === 0 || (m.tags ?? []).some(t => selectedTags.includes(t))
-      return matchesSearch && matchesTags
+      return matchesTags
     })
-  }, [doneMeetings, search, selectedTags])
+  }, [doneMeetings, selectedTags])
 
   const filteredUpcoming = useMemo(() => {
     if (!selectedDay) return upcomingMeetings
@@ -318,17 +378,17 @@ export default function MeetingsView({
           ))}
         </div>
 
-        {loading && (
+        {(tab === 'done' ? doneLoading : upcomingLoading) && (
           <div style={{ display: 'flex', justifyContent: 'center', paddingTop: 'var(--space-12)' }}>
             <span className="spinner" style={{ width: 32, height: 32, borderWidth: 3 }} />
           </div>
         )}
-        {!loading && error && (
+        {error && (
           <div style={{ color: 'var(--color-error)', fontSize: 'var(--font-size-sm)' }}>{error}</div>
         )}
 
         {/* Завершённые */}
-        {!loading && tab === 'done' && (
+        {tab === 'done' && (
           <>
             <div style={{ marginBottom: 'var(--space-4)', position: 'relative' }}>
               <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6"
@@ -338,6 +398,25 @@ export default function MeetingsView({
               <input className="input" value={search} onChange={e => setSearch(e.target.value)}
                 placeholder="Поиск по названию, тегам, содержанию…" style={{ paddingLeft: 36 }} />
             </div>
+
+            <div style={{ marginBottom: 'var(--space-4)' }}>
+              <button type="button" className="btn btn-secondary" aria-expanded={doneCalendarOpen}
+                onClick={() => setDoneCalendarOpen(open => !open)}>
+                По дате {doneDay ? `· ${new Date(doneDay + 'T12:00:00').toLocaleDateString('ru-RU')}` : ''} {doneCalendarOpen ? '▴' : '▾'}
+              </button>
+              {doneDay && (
+                <button type="button" onClick={() => setDoneDay(null)}
+                  style={{ marginLeft: 8, color: 'var(--color-accent)', background: 'none', border: 'none', cursor: 'pointer' }}>
+                  Сбросить дату
+                </button>
+              )}
+            </div>
+            {doneCalendarOpen && (
+              <div style={{ marginBottom: 'var(--space-4)' }}>
+                <MiniCalendar meetingDates={doneCalendarDates} selectedDay={doneDay}
+                  onSelectDay={setDoneDay} onMonthChange={loadDoneCalendarMonth} />
+              </div>
+            )}
 
             {availableTags.length > 0 && (
               <>
@@ -373,12 +452,12 @@ export default function MeetingsView({
               </>
             )}
 
-            {filteredDone.length === 0 ? (
+            {!doneLoading && (filteredDone.length === 0 ? (
               <div className="empty-state">
-                <div className="empty-state-icon">{search ? '🔍' : '📅'}</div>
-                <div className="empty-state-title">{search ? 'Ничего не найдено' : 'Нет записей встреч'}</div>
+                <div className="empty-state-icon">{search || doneDay ? '🔍' : '📅'}</div>
+                <div className="empty-state-title">{search || doneDay ? 'Ничего не найдено' : 'Нет записей встреч'}</div>
                 <p className="empty-state-text">
-                  {search ? 'Попробуйте другой запрос' : 'Когда запись будет готова, она появится здесь автоматически.'}
+                  {search || doneDay ? 'Попробуйте другой запрос или дату' : 'Когда запись будет готова, она появится здесь автоматически.'}
                 </p>
               </div>
             ) : (
@@ -392,12 +471,19 @@ export default function MeetingsView({
                   />
                 ))}
               </div>
+            ))}
+            {!doneLoading && doneHasMore && (
+              <div style={{ textAlign: 'center', marginTop: 'var(--space-5)' }}>
+                <button type="button" className="btn btn-secondary" onClick={loadMoreDone} disabled={doneMoreLoading}>
+                  {doneMoreLoading ? 'Загрузка…' : 'Показать ещё'}
+                </button>
+              </div>
             )}
           </>
         )}
 
         {/* Запланированные */}
-        {!loading && tab === 'upcoming' && (
+        {!upcomingLoading && tab === 'upcoming' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-5)' }}>
             {admin && onSetAssistantEnabled && (
               <div className="card" style={{

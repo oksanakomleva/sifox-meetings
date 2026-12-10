@@ -6,7 +6,8 @@ export default function Meetings() {
     <MeetingsView
       title="Мои встречи"
       subtitle="Записи встреч, в которых вы участвовали"
-      fetchDone={() => api.meetings.list(100).then(r => r.meetings)}
+      fetchDone={(limit, offset, filters) => api.meetings.list(limit, offset, filters)}
+      fetchDoneDates={(startFrom, startTo) => api.meetings.completedDates(startFrom, startTo).then(r => r.dates)}
       fetchUpcoming={() => api.meetings.upcoming().then(r => r.meetings)}
     />
   )

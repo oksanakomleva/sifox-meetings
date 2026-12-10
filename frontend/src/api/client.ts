@@ -10,6 +10,17 @@ export interface StorageFile {
   user_email: string | null
 }
 
+export interface MeetingListFilters {
+  q?: string
+  start_from?: string
+  start_to?: string
+}
+
+export interface MeetingListPage {
+  meetings: import('../types').Meeting[]
+  has_more: boolean
+}
+
 const BASE = '/api'
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
@@ -95,8 +106,10 @@ export const api = {
       request<{ code: string; expires_minutes: number }>('/meetings/mattermost-recorder/link-code', {
         method: 'POST',
       }),
-    list: (limit = 20, offset = 0) =>
-      request<{ meetings: import('../types').Meeting[] }>(`/meetings?limit=${limit}&offset=${offset}`),
+    list: (limit = 20, offset = 0, filters: MeetingListFilters = {}) =>
+      request<MeetingListPage>(`/meetings?${qs({ limit, offset, ...filters })}`),
+    completedDates: (startFrom: string, startTo: string) =>
+      request<{ dates: string[] }>(`/meetings/completed-dates?${qs({ start_from: startFrom, start_to: startTo })}`),
     get: (id: string) => request<import('../types').Meeting>(`/meetings/${id}`),
     transcript: (id: string) =>
       request<{ transcript: string }>(`/meetings/${id}/transcript`),
@@ -129,6 +142,12 @@ export const api = {
     audioDownloadUrl: (id: string) => `/api/meetings/${id}/audio?download=1`,
     calendarStatus: () =>
       request<{ connected: boolean; has_enabled_calendar: boolean; calendar_count: number; google_account_email: string | null }>('/meetings/calendar-status'),
+    myCalendars: () =>
+      request<{ calendars: import('../types').Calendar[] }>('/meetings/my-calendars'),
+    setMyCalendarEnabled: (calId: number, enabled: boolean) =>
+      request<{ ok: boolean }>(`/meetings/my-calendars/${calId}`, {
+        method: 'PATCH', body: JSON.stringify({ record_enabled: enabled }),
+      }),
     week: () => request<{ meetings: import('../types').Meeting[] }>('/meetings/week'),
     weekSummary: () =>
       request<{ summary: string | null; count: number }>('/meetings/week-summary'),
@@ -165,8 +184,10 @@ export const api = {
         body: JSON.stringify({ record_enabled: enabled }),
       }),
     syncCalendars: () => request<void>('/admin/calendars/sync', { method: 'POST' }),
-    allMeetings: (limit = 100, offset = 0) =>
-      request<{ meetings: import('../types').Meeting[] }>(`/admin/meetings?limit=${limit}&offset=${offset}`),
+    allMeetings: (limit = 100, offset = 0, filters: MeetingListFilters = {}, completedOnly = false) =>
+      request<MeetingListPage>(`/admin/meetings?${qs({ limit, offset, ...filters, completed_only: completedOnly ? 'true' : undefined })}`),
+    completedDates: (startFrom: string, startTo: string) =>
+      request<{ dates: string[] }>(`/admin/meetings/completed-dates?${qs({ start_from: startFrom, start_to: startTo })}`),
     upcoming: () =>
       request<{ meetings: import('../types').Meeting[] }>('/admin/upcoming'),
     setMeetingAssistantEnabled: (meetingId: string, enabled: boolean) =>

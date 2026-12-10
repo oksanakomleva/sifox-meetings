@@ -170,10 +170,8 @@ async def _process_callback(
         account_email = (calendar_identity.get("email") or "").strip().lower()
         if not account_id or not account_email or calendar_identity.get("email_verified") is not True:
             return RedirectResponse(f"{config.BASE_URL}/?calendar_error=email_unverified")
-        if config.APP_ENV == "staging" and (
-            session["email"].lower() != config.GITLAB_PILOT_EMAIL.lower()
-            or account_email != config.STAGING_CALENDAR_TEST_EMAIL.strip().lower()
-        ):
+        if (config.APP_ENV == "staging"
+                and account_email != config.STAGING_CALENDAR_TEST_EMAIL.strip().lower()):
             return RedirectResponse(f"{config.BASE_URL}/?calendar_error=account_not_allowed")
         tokens = result["tokens"]
         was_connected = await models.get_google_token(user_id)
@@ -338,10 +336,8 @@ async def connect_calendar(
     if not session_token:
         raise HTTPException(401, "Not authenticated")
     session = await models.get_session(session_token)
-    if not session:
+    if not session or not session.get("is_active", True) or session.get("is_preview"):
         raise HTTPException(401, "Session expired")
-    if config.APP_ENV == "staging" and session["email"].lower() != config.GITLAB_PILOT_EMAIL.lower():
-        raise HTTPException(403, "Календарный пилот доступен только тестировщику")
     url = google_oauth.get_calendar_url(
         session["user_id"],
         session_token=session_token,
