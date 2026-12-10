@@ -107,9 +107,9 @@ export default function ManualRecordingModal({ onClose, onStarted }: Props) {
           </div>
         ) : (
           <form onSubmit={start} style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-3)' }}>
-            <label htmlFor="manual-telemost-url">Ссылка Телемоста или Zoom</label>
+            <label htmlFor="manual-telemost-url">Ссылка на встречу в Телемосте</label>
             <input id="manual-telemost-url" className="input" type="url" required
-              placeholder="https://telemost.yandex.ru/j/... или https://zoom.us/j/..." value={url}
+              placeholder="https://telemost.yandex.ru/j/..." value={url}
               onChange={event => setUrl(event.target.value)} />
             <label htmlFor="manual-meeting-title">Название встречи (необязательно)</label>
             <input id="manual-meeting-title" className="input" maxLength={120}
@@ -130,7 +130,7 @@ export default function ManualRecordingModal({ onClose, onStarted }: Props) {
           ) : mm.linked ? (
             <p style={{ margin: 0, fontSize: 'var(--font-size-sm)' }}>
               Аккаунт привязан. Пришлите {mm.bot_username ? <>@{mm.bot_username}</> : 'протоколлеру'}
-              {' '}ссылку Телемоста или Zoom отдельным личным сообщением.
+              {' '}ссылку на встречу в Телемосте отдельным личным сообщением.
             </p>
           ) : (
             <div style={{ fontSize: 'var(--font-size-sm)', display: 'flex', flexDirection: 'column', gap: 8 }}>
