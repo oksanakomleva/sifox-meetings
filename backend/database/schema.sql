@@ -323,23 +323,40 @@ ALTER TABLE meetings ADD COLUMN IF NOT EXISTS google_event_id TEXT;
 -- 2. Backfill existing rows from their calendar link. A recurring meeting that was
 --    collapsed into one row has many links; take the most recent one so the row
 --    stays attached to its latest synced occurrence and is not duplicated on the
---    next sync. Same google_event_id always maps to one meeting (old URL-dedup
---    invariant), so this cannot create duplicate google_event_id values.
-UPDATE meetings m
-SET google_event_id = sub.google_event_id
-FROM (
-    SELECT DISTINCT ON (l.meeting_id) l.meeting_id, l.google_event_id
-    FROM calendar_meeting_links l
-    ORDER BY l.meeting_id, l.created_at DESC
-) sub
-WHERE sub.meeting_id = m.id AND m.google_event_id IS NULL;
+--    next sync. The unique index marks completion of this migration. On later
+--    starts, a NULL can be intentional: upsert_meeting releases the ID from an
+--    archived occurrence before moving it to a new one. Never revive that link.
+DO $$
+BEGIN
+    IF to_regclass('idx_meetings_google_event_id') IS NULL THEN
+        WITH latest_link AS (
+            SELECT DISTINCT ON (l.meeting_id)
+                l.meeting_id, l.google_event_id, l.created_at
+            FROM calendar_meeting_links l
+            JOIN meetings candidate ON candidate.id = l.meeting_id
+            WHERE candidate.google_event_id IS NULL
+            ORDER BY l.meeting_id, l.created_at DESC, l.google_event_id
+        ), unclaimed AS (
+            SELECT DISTINCT ON (l.google_event_id) l.meeting_id, l.google_event_id
+            FROM latest_link l
+            WHERE NOT EXISTS (
+                SELECT 1 FROM meetings owner WHERE owner.google_event_id = l.google_event_id
+            )
+            ORDER BY l.google_event_id, l.created_at DESC, l.meeting_id
+        )
+        UPDATE meetings m
+        SET google_event_id = unclaimed.google_event_id
+        FROM unclaimed
+        WHERE unclaimed.meeting_id = m.id AND m.google_event_id IS NULL;
+    END IF;
+END $$;
 
 -- 3. Drop the UNIQUE constraint on meeting_url (auto-named meetings_meeting_url_key).
 --    A permanent Telemost room may now back many meetings. The non-unique
 --    idx_meetings_url index is kept for lookups.
 ALTER TABLE meetings DROP CONSTRAINT IF EXISTS meetings_meeting_url_key;
 
--- 4. New dedup key: partial unique index on google_event_id (ON CONFLICT target).
+-- 4. New dedup key and completion marker: partial unique index on google_event_id.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_meetings_google_event_id
     ON meetings(google_event_id) WHERE google_event_id IS NOT NULL;
 
