@@ -137,6 +137,12 @@ export const api = {
     audioDownloadUrl: (id: string) => `/api/meetings/${id}/audio?download=1`,
     calendarStatus: () =>
       request<{ connected: boolean; has_enabled_calendar: boolean; calendar_count: number; google_account_email: string | null }>('/meetings/calendar-status'),
+    myCalendars: () =>
+      request<{ calendars: import('../types').Calendar[] }>('/meetings/my-calendars'),
+    setMyCalendarEnabled: (calId: number, enabled: boolean) =>
+      request<{ ok: boolean }>(`/meetings/my-calendars/${calId}`, {
+        method: 'PATCH', body: JSON.stringify({ record_enabled: enabled }),
+      }),
     week: () => request<{ meetings: import('../types').Meeting[] }>('/meetings/week'),
     weekSummary: () =>
       request<{ summary: string | null; count: number }>('/meetings/week-summary'),

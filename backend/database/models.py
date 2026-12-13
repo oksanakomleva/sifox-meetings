@@ -472,6 +472,21 @@ async def set_calendar_record_enabled(calendar_id: int, enabled: bool) -> None:
         )
 
 
+async def set_own_calendar_record_enabled(user_id: int, calendar_id: int, enabled: bool) -> bool:
+    """Let a user select only calendars discovered from their own OAuth account."""
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """UPDATE calendars
+               SET is_managed = CASE WHEN $3 THEN TRUE ELSE is_managed END,
+                   record_enabled = $3
+               WHERE id = $2 AND owner_user_id = $1
+               RETURNING id""",
+            user_id, calendar_id, enabled,
+        )
+    return row is not None
+
+
 async def set_calendar_managed(calendar_id: int, managed: bool) -> bool:
     """Only change Sifox tracking; never delete Google calendars or recordings."""
     pool = await get_pool()

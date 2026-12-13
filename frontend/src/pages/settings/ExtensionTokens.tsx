@@ -103,7 +103,7 @@ export default function ExtensionTokens() {
           <div style={cardTitle}>Как пользоваться</div>
           <p style={{ margin: '0 0 6px', fontWeight: 600 }}>Когда вы на встрече:</p>
           <ul style={{ margin: '0 0 12px', paddingLeft: 20, lineHeight: 1.8 }}>
-            <li>Откройте вкладку со встречей (Google Meet, Zoom-web, любой звонок в браузере).</li>
+            <li>Откройте вкладку браузера, в которой проходит встреча.</li>
             <li>Кликните иконку расширения → при необходимости поправьте название →
               <b> «● Начать запись»</b>.</li>
             <li>Идёт запись — на иконке появляется метка <b>REC</b>. Попап можно закрыть,

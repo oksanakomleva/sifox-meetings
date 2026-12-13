@@ -304,7 +304,7 @@ async def connect_calendar(
     if not session_token:
         raise HTTPException(401, "Not authenticated")
     session = await models.get_session(session_token)
-    if not session:
+    if not session or not session.get("is_active", True) or session.get("is_preview"):
         raise HTTPException(401, "Session expired")
     url = google_oauth.get_calendar_url(
         session["user_id"],

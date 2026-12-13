@@ -28,6 +28,31 @@ async def calendar_status(user: CurrentUser):
     return await models.get_calendar_status(user["user_id"])
 
 
+@router.get("/my-calendars")
+async def my_calendars(user: CurrentUser):
+    """List only the signed-in user's connected calendars."""
+    managed = await models.get_calendars(owner_user_id=user["user_id"])
+    available = await models.get_calendars(owner_user_id=user["user_id"], managed=False)
+    return {"calendars": managed + available}
+
+
+class SetOwnCalendarEnabledRequest(BaseModel):
+    record_enabled: bool
+
+
+@router.patch("/my-calendars/{calendar_id}")
+async def set_my_calendar_enabled(
+    calendar_id: int, req: SetOwnCalendarEnabledRequest, user: CurrentUser,
+):
+    if user.get("is_preview"):
+        raise HTTPException(403, "В режиме просмотра нельзя менять настройки календаря")
+    if not await models.set_own_calendar_record_enabled(
+        user["user_id"], calendar_id, req.record_enabled,
+    ):
+        raise HTTPException(404, "Календарь не найден")
+    return {"ok": True}
+
+
 # Skimmable-by-design weekly summary. Kept short on purpose: a one-glance recap
 # plus one line per topic/meeting. Length is bounded by both this format and a
 # small max_tokens below.
