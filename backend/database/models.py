@@ -1347,6 +1347,32 @@ async def get_meetings_for_user(
     return [dict(r) for r in rows]
 
 
+async def get_mcp_meeting(user_id: int, email: str, meeting_id: uuid.UUID,
+                          *, protocol: bool, offset: int, size: int, query: str):
+    """Read only a bounded slice under the ordinary completed-meeting ACL."""
+    pool = await get_pool()
+    return await pool.fetchrow(
+        f"""
+        WITH permitted AS (
+            SELECT m.id, m.title, m.start_time,
+                   CASE WHEN $4::boolean THEN m.summary ELSE m.transcript END AS body
+            FROM meetings m
+            WHERE m.id = $3 AND m.status = 'done' AND ({_USER_DONE_MEETING_ACCESS})
+        ), located AS (
+            SELECT *, CASE WHEN $6::text = '' THEN 1 ELSE
+                strpos(lower(substr(body, $5::int + 1)), lower($6)) END AS pos
+            FROM permitted
+        ), excerpt AS (
+            SELECT *, $5 + greatest(0, pos - 1 - least(120, $7::int - length($6))) AS first_char
+            FROM located
+        )
+        SELECT id, title, start_time, first_char,
+               CASE WHEN pos > 0 THEN substr(body, first_char + 1, $7::int + 1) END AS fragment
+        FROM excerpt
+        """, user_id, email, meeting_id, protocol, offset, query, size,
+    )
+
+
 async def get_completed_meeting_starts_for_user(
     user_id: int, start_from: datetime, start_to: datetime,
 ) -> list[datetime]:

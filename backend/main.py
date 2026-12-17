@@ -32,6 +32,9 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI):
     # ── Startup ──────────────────────────────────────────────────────────
     await init_db(config.DATABASE_URL)
+    if config.APP_ENV == "staging":
+        from auth.mcp import init_grants
+        await init_grants()
 
     # Ensure the network-backed audio dir exists without blocking the event loop.
     from services import fsio
@@ -156,6 +159,17 @@ app.include_router(admin_router)
 app.include_router(extension_router)
 app.include_router(communications_router)
 app.include_router(share_router)
+
+if config.APP_ENV == "staging":
+    from api.mcp import router as mcp_router
+    from auth.mcp import router as mcp_auth_router
+    app.add_middleware(
+        RequestBodyLimitMiddleware,
+        paths={"/mcp", "/oauth/register", "/oauth/authorize", "/oauth/token"},
+        max_bytes=32 * 1024,
+    )
+    app.include_router(mcp_auth_router)
+    app.include_router(mcp_router)
 
 
 @app.get("/live")
