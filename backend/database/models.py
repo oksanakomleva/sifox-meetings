@@ -538,6 +538,7 @@ async def upsert_meeting(
     title: str,
     start_time: datetime,
     google_event_id: str | None = None,
+    scheduled_end: datetime | None = None,
 ) -> dict[str, Any]:
     """Insert or update a meeting.
 
@@ -572,11 +573,11 @@ async def upsert_meeting(
             if existing is None:
                 row = await conn.fetchrow(
                     """
-                    INSERT INTO meetings (meeting_url, title, start_time, google_event_id)
-                    VALUES ($1, $2, $3, $4)
+                    INSERT INTO meetings (meeting_url, title, start_time, google_event_id, scheduled_end)
+                    VALUES ($1, $2, $3, $4, $5)
                     RETURNING *
                     """,
-                    meeting_url, title, start_time, google_event_id,
+                    meeting_url, title, start_time, google_event_id, scheduled_end,
                 )
                 return dict(row)
 
@@ -599,11 +600,11 @@ async def upsert_meeting(
                 )
                 row = await conn.fetchrow(
                     """
-                    INSERT INTO meetings (meeting_url, title, start_time, google_event_id)
-                    VALUES ($1, $2, $3, $4)
+                    INSERT INTO meetings (meeting_url, title, start_time, google_event_id, scheduled_end)
+                    VALUES ($1, $2, $3, $4, $5)
                     RETURNING *
                     """,
-                    meeting_url, title, start_time, google_event_id,
+                    meeting_url, title, start_time, google_event_id, scheduled_end,
                 )
                 logger.info(
                     "Event %s rescheduled (%s → %s): archived recording %s, new occurrence %s",
@@ -619,13 +620,14 @@ async def upsert_meeting(
                 """
                 UPDATE meetings
                    SET title = COALESCE($2, title),
-                       meeting_url = $1,
+                       meeting_url = CASE WHEN status = 'pending' THEN $1 ELSE meeting_url END,
+                       scheduled_end = COALESCE($5, scheduled_end),
                        updated_at = NOW(),
                        start_time = CASE WHEN status = 'pending' THEN $3 ELSE start_time END
                  WHERE id = $4
                 RETURNING *
                 """,
-                meeting_url, title, start_time, existing["id"],
+                meeting_url, title, start_time, existing["id"], scheduled_end,
             )
             return dict(row)
 
@@ -688,7 +690,7 @@ async def get_meeting_by_url(meeting_url: str) -> dict[str, Any] | None:
     return dict(row) if row else None
 
 
-async def claim_meeting_for_recording(meeting_id: str) -> bool:
+async def claim_meeting_for_recording(meeting_id: str, room_url: str) -> bool:
     """
     Atomically claim a pending meeting for recording.
     Returns True if successfully claimed, False if already taken.
@@ -705,8 +707,12 @@ async def claim_meeting_for_recording(meeting_id: str) -> bool:
     async with pool.acquire() as conn:
         result = await conn.execute(
             """
-            UPDATE meetings SET status = 'joining', updated_at = NOW()
+            UPDATE meetings SET status = 'joining', updated_at = NOW(),
+                join_attempts = join_attempts + 1, error_message = NULL
             WHERE id = $1 AND status = 'pending'
+              AND meeting_url = $2 AND join_attempts < 2 AND NOT join_confirmed
+              AND (join_attempts = 0 OR
+                   NOW() < COALESCE(scheduled_end, start_time + interval '30 minutes'))
               AND (
                   (meetings.google_event_id IS NULL
                    AND NOT EXISTS (SELECT 1 FROM calendar_meeting_links l WHERE l.meeting_id = meetings.id))
@@ -738,9 +744,35 @@ async def claim_meeting_for_recording(meeting_id: str) -> bool:
                     )
               )
             """,
-            meeting_id,
+            meeting_id, room_url,
         )
     return result == "UPDATE 1"
+
+
+async def finish_join_failure(mid: str, reason: str, retry: bool) -> None:
+    """CAS: never reset an admitted/recording meeting or an operator's decision."""
+    pool = await get_pool()
+    await pool.execute("""
+        UPDATE meetings SET status = CASE
+            WHEN $3 AND join_attempts = 1 AND NOT join_confirmed AND
+                 NOW() < COALESCE(scheduled_end, start_time + interval '30 minutes')
+            THEN 'pending' ELSE 'error' END,
+            join_browser_started = CASE WHEN $3 THEN FALSE ELSE join_browser_started END,
+            error_message = 'Подключение: ' || $2, updated_at = NOW()
+        WHERE id = $1 AND status = 'joining'
+    """, mid, reason, retry)
+
+
+async def join_recovery_candidates() -> list:
+    pool = await get_pool()
+    # Expire a queued retry even if the calendar window closed between scheduler ticks.
+    await pool.execute("""
+        UPDATE meetings SET status='error', updated_at=NOW(),
+            error_message=COALESCE(error_message,'Не удалось подключиться') || ' — время встречи истекло'
+        WHERE status='pending' AND join_attempts > 0
+          AND NOW() >= COALESCE(scheduled_end, start_time + interval '30 minutes')
+    """)
+    return await pool.fetch("SELECT id, meeting_url FROM meetings WHERE status='joining' AND join_attempts > 0")
 
 
 async def mark_duplicate_if_sibling_active(meeting_id: str) -> bool:
@@ -1663,7 +1695,8 @@ async def get_pending_meetings_to_start(within_minutes: int = 2) -> list[dict]:
             SELECT m.* FROM meetings m
             WHERE m.status = 'pending'
               AND m.start_time <= NOW() + ($1 * interval '1 minute')
-              AND m.start_time >= NOW() - interval '30 minutes'
+              AND (m.start_time >= NOW() - interval '30 minutes' OR
+                   (m.join_attempts = 1 AND m.scheduled_end > NOW()))
               AND (
                   (m.google_event_id IS NULL
                    AND NOT EXISTS (SELECT 1 FROM calendar_meeting_links l WHERE l.meeting_id = m.id))

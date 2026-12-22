@@ -194,6 +194,10 @@ export default function MeetingDetail() {
           </div>
         </div>
 
+        {meeting.status === 'error' && meeting.error_message?.startsWith('Подключение: ') && (
+          <p role="status" style={{ color: 'var(--color-error)' }}>{meeting.error_message}</p>
+        )}
+
         {/* Meta row */}
         <div style={{ marginTop: 'var(--space-3)', display: 'flex', flexWrap: 'wrap', gap: 'var(--space-4)', alignItems: 'center' }}>
           {meeting.meeting_type && (

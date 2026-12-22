@@ -147,6 +147,8 @@ def _fetch_events_sync(token_row: dict, calendar_ids: list[str], days: int = 7) 
                 "google_id": item["id"],
                 "title": item.get("summary", "Встреча"),
                 "start": start_dt,
+                "end": (datetime.fromisoformat(item["end"]["dateTime"])
+                        if item.get("end", {}).get("dateTime") else None),
                 "url": telemost_url,
                 "calendar_id": cal_id,
                 "attendee_emails": _get_attendee_emails(item),
@@ -310,6 +312,7 @@ async def sync_user_events(user_id: int) -> None:
             title=ev["title"],
             start_time=ev["start"],
             google_event_id=ev["google_id"],
+            scheduled_end=ev.get("end"),
         )
         # Link calendar event to meeting (with attendees)
         await models.link_calendar_event_to_meeting(

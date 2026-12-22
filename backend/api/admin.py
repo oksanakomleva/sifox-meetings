@@ -466,10 +466,11 @@ async def restart_meeting(meeting_id: str, admin: AdminUser):
             """
             UPDATE meetings
                SET status        = 'pending',
+                   join_attempts = 0, join_confirmed = FALSE, join_browser_started = FALSE,
                    start_time    = NOW(),
                    error_message = NULL,
                    updated_at    = NOW()
-             WHERE id = $1
+             WHERE id = $1 AND status IN ('done', 'error', 'no_show')
             RETURNING id, status, start_time
             """,
             meeting_id,

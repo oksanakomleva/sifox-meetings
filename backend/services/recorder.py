@@ -17,7 +17,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 from config import config
 from database import models
-from services import fsio
+from services import fsio, join_guard
 from services.transcriber import transcribe_audio
 from services.analyzer import analyze_meeting
 
@@ -179,6 +179,7 @@ _ZOOM_CAPTURE_LAUNCH_SCRIPT = r"""
 def _find_pids_with_environment(
     entry: str,
     proc_root: Path = Path("/proc"),
+    *, strict: bool = False,
 ) -> list[int]:
     """Find Linux processes carrying one exact environment entry.
 
@@ -191,13 +192,19 @@ def _find_pids_with_environment(
     try:
         children = list(proc_root.iterdir())
     except OSError:
+        if strict:
+            raise
         return result
     for child in children:
         if not child.name.isdigit():
             continue
         try:
             values = (child / "environ").read_bytes().split(b"\0")
-        except (OSError, PermissionError):
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            if strict:
+                raise
             continue
         if expected in values:
             result.append(int(child.name))
@@ -432,7 +439,7 @@ async def recover_interrupted_meetings() -> None:
 
     async with pool.acquire() as conn:
         recording = await conn.fetch(
-            "SELECT id, title FROM meetings WHERE status IN ('joining', 'recording')"
+            "SELECT id, title, meeting_url, join_attempts FROM meetings WHERE status IN ('joining', 'recording')"
         )
         # Find meetings stuck mid-processing
         stuck = await conn.fetch(
@@ -466,6 +473,9 @@ async def recover_interrupted_meetings() -> None:
     for row in recording:
         mid = str(row["id"])
         title = row["title"] or mid[:8]
+        if row["join_attempts"]:
+            await _recover_unowned_join(mid, row["meeting_url"], include_recording=True)
+            continue
         audio = await find_audio_on_disk(mid)
         if audio is not None:
             logger.warning(
@@ -573,8 +583,24 @@ async def start_recording(meeting_id: str) -> bool:
         logger.info("Meeting %s already recording", meeting_id)
         return True
 
-    claimed = await models.claim_meeting_for_recording(meeting_id)
-    if not claimed:
+    meeting = await models.get_meeting(meeting_id)
+    if not meeting or meeting["status"] != "pending":
+        return False
+    room_url = meeting["meeting_url"]
+    owner = await join_guard.try_own(room_url)
+    if owner is None:
+        await models.mark_duplicate_if_sibling_active(meeting_id)
+        return False
+    try:
+        claimed = await models.claim_meeting_for_recording(meeting_id, room_url)
+        if claimed:
+            task = asyncio.create_task(
+                _owned_pipeline(meeting_id, owner), name=f"record-{meeting_id[:8]}"
+            )
+            _active[meeting_id] = task
+            task.add_done_callback(lambda _: _active.pop(meeting_id, None))
+            owner = None  # task owns the connection
+            return True
         # Either claimed by another worker, or a duplicate calendar event for a
         # Telemost room that is already being recorded. Mark duplicates so they
         # don't linger as pending and later join an already-finished meeting.
@@ -587,18 +613,62 @@ async def start_recording(meeting_id: str) -> bool:
             logger.info("Meeting %s already claimed by another worker", meeting_id)
         return False
 
-    task = asyncio.create_task(
-        _record_pipeline(meeting_id),
-        name=f"record-{meeting_id[:8]}",
-    )
-    _active[meeting_id] = task
-    task.add_done_callback(lambda _: _active.pop(meeting_id, None))
-    return True
+    finally:
+        if owner is not None:
+            await owner.close(timeout=5)
+
+
+class JoinFailure(Exception):
+    def __init__(self, reason, retry=True):
+        super().__init__(reason)
+        self.retry = retry
+
+
+async def _owned_pipeline(mid, owner):
+    try:
+        try:
+            await _record_pipeline(mid, owner)
+        except JoinFailure as exc:
+            await models.finish_join_failure(mid, str(exc), exc.retry)
+        except Exception as exc:
+            logger.exception("Recorder initialization or cleanup failed for %s (%s)", mid[:8], type(exc).__name__)
+            row = await models.get_meeting(mid)
+            safe = bool(row and not row["join_browser_started"])
+            await models.finish_join_failure(mid, "Сбой подготовки записи: " + type(exc).__name__, safe)
+    finally:
+        await owner.close(timeout=5)
+
+
+async def _recover_unowned_join(mid, url, *, include_recording=False):
+    if mid in _active:
+        return
+    owner = await join_guard.try_own(url)
+    if owner is None:
+        return  # another process still owns this room, regardless of age
+    try:
+        row = await models.get_meeting(mid)
+        if not row or row["meeting_url"] != url or row["status"] not in (
+            ("joining", "recording") if include_recording else ("joining",)
+        ):
+            return
+        audio = await find_audio_on_disk(mid)
+        if audio is not None:
+            await models.update_meeting_status(mid, "transcribing")
+            spawn_tracked(mid, _recover_pipeline(mid, audio), name=f"salvage-{mid[:8]}")
+        elif row["status"] == "recording":
+            await models.update_meeting_status(mid, "error", "Запись прервана, аудиофайл не найден")
+        else:
+            uncertain = row["join_browser_started"] or row["join_confirmed"]
+            reason = ("Нельзя подтвердить выход первого бота; повтор отключён" if uncertain
+                      else "Подключение прервано до запуска браузера")
+            await models.finish_join_failure(mid, reason, not uncertain)
+    finally:
+        await owner.close(timeout=5)
 
 
 # ── Pipeline ──────────────────────────────────────────────────────────────────
 
-async def _record_pipeline(meeting_id: str) -> None:
+async def _record_pipeline(meeting_id: str, owner) -> None:
     meeting = await models.get_meeting(meeting_id)
     if not meeting:
         return
@@ -627,6 +697,9 @@ async def _record_pipeline(meeting_id: str) -> None:
         or bool(meeting.get("assistant_enabled"))
     )
     speak_enabled = assistant_enabled and config.LIVE_ASSISTANT_SPEAK
+    admitted = False
+    browser_started = False
+    step = "подготовка записи"
 
     try:
         startup_deadline = (
@@ -635,6 +708,8 @@ async def _record_pipeline(meeting_id: str) -> None:
 
         async def startup_step(factory, label: str, step_timeout: float):
             """Run one admission step within both its own and the total deadline."""
+            nonlocal step
+            step = label
             remaining = startup_deadline - time.monotonic()
             if remaining <= 0:
                 raise RuntimeError(
@@ -774,6 +849,15 @@ async def _record_pipeline(meeting_id: str) -> None:
             # Relying only on PulseAudio's process-global default source
             # races when two meetings start at the same time.
             browser_env["PULSE_SOURCE"] = botmic_source_name
+        # Durable fence BEFORE launch, using the lock-owning connection. If its
+        # acknowledgement is lost, recovery must not guess a browser is gone.
+        fenced = await owner.execute(
+            "UPDATE meetings SET join_browser_started=TRUE WHERE id=$1 AND status='joining'",
+            meeting_id,
+        )
+        if fenced != "UPDATE 1":
+            return
+        browser_started = True
         browser = await startup_step(
             lambda: pw.chromium.launch(
                 # Telemost 3's anonymous guest flow completes reliably in
@@ -820,6 +904,12 @@ async def _record_pipeline(meeting_id: str) -> None:
         )
 
         # 3. Join meeting
+        if meeting["join_attempts"] > 1:
+            retry_end = meeting["scheduled_end"] or (meeting["start_time"] + timedelta(minutes=30))
+            remaining = (retry_end - datetime.now(timezone.utc)).total_seconds()
+            if remaining <= 0:
+                raise JoinFailure("Время встречи истекло до повторного входа", False)
+            startup_deadline = min(startup_deadline, time.monotonic() + remaining)
         joined = await startup_step(
             lambda: _join_meeting(
                 page,
@@ -830,6 +920,8 @@ async def _record_pipeline(meeting_id: str) -> None:
             "вход во встречу",
             max(30, config.RECORDER_STARTUP_TIMEOUT_SEC),
         )
+        admitted = True
+        await owner.execute("UPDATE meetings SET join_confirmed=TRUE WHERE id=$1 AND status='joining'", meeting_id)
         if service == "zoom":
             participants, page = joined
             participant_seen_at_join = False
@@ -1005,6 +1097,8 @@ async def _record_pipeline(meeting_id: str) -> None:
         pw = None
 
         # 8–9. Transcribe → store → MP3 → analyze (shared with extension uploads)
+        await models.update_meeting_status(meeting_id, "transcribing")
+        await owner.close(timeout=5)  # long transcriptions need no exclusive browser ownership
         await transcribe_and_analyze(
             meeting_id,
             audio_path,
@@ -1039,7 +1133,11 @@ async def _record_pipeline(meeting_id: str) -> None:
                 meeting_id[:8],
                 snapshot_exc,
             )
-        await models.update_meeting_status(meeting_id, "error", str(e)[:500])
+        if not admitted:
+            reason = (str(e) if isinstance(e, JoinFailure)
+                      else f"Не удалось выполнить этап «{step}» ({type(e).__name__})")
+            raise JoinFailure(reason, not isinstance(e, JoinFailure) or e.retry) from e
+        await models.update_meeting_status(meeting_id, "error", str(e)[:500] or type(e).__name__)
     finally:
         if audio_proc and audio_proc.returncode is None:
             await _stop_audio_capture(audio_proc)
@@ -1079,6 +1177,12 @@ async def _record_pipeline(meeting_id: str) -> None:
             except Exception as exc:
                 logger.warning("Bot microphone sink cleanup failed: %s", exc)
         _e2e_finish_requested.discard(meeting_id)
+        if browser_started and not admitted:
+            # Only retry once the first browser demonstrably no longer exists.
+            if not Path("/proc/self/environ").is_file() or await asyncio.to_thread(
+                _find_pids_with_environment, f"PULSE_SINK={sink_name}", strict=True
+            ):
+                raise JoinFailure("Не подтверждён выход первого бота; повтор отключён", False)
 
 
 # ── Shared post-capture pipeline ──────────────────────────────────────────────
@@ -2030,6 +2134,8 @@ async def _telemost_surface_state(surface) -> dict:
             )
           ].filter(Boolean).length;
           return {
+            ended: [...document.querySelectorAll('h1,h2,h3,[role="alert"],[role="dialog"]')]
+              .filter(visible).some(e => /^(?:конференция завершена|встреча завершена|звонок заверш[её]н|(?:the )?meeting has ended|call has ended)[.!]?$/i.test((e.textContent || '').trim())),
             has_leave: controls.some(x =>
               x.includes('выйти') || x.includes('покинуть') ||
               x.includes('завершить звонок') ||
@@ -2072,6 +2178,7 @@ async def _telemost_call_state(page) -> dict:
         raise RuntimeError("Telemost call state unavailable: " + "; ".join(errors))
 
     combined = {
+        "ended": any(s.get("ended") for _, s in states),
         "has_leave": any(s.get("has_leave") for _, s in states),
         "has_mic": any(s.get("has_mic") for _, s in states),
         "has_join": any(s.get("has_join") for _, s in states),
@@ -2359,6 +2466,8 @@ async def _join_meeting(
         logger.info("Telemost post-join probe %d: %s", probe, state)
         if _is_join_confirmed(state):
             break
+        if state.get("ended"):
+            raise JoinFailure("Встреча уже завершена", False)
 
         if state.get("has_waiting_room"):
             if not waiting_logged:
@@ -2379,11 +2488,8 @@ async def _join_meeting(
                 last_click_at = time.monotonic()
     else:
         await snap("3-join-failed")
-        raise RuntimeError(
-            f"Telemost join was not confirmed after {wait_seconds:.0f}s; "
-            "visible state: "
-            f"{str(state)[:1000]}"
-        )
+        raise JoinFailure("Организатор не подтвердил вход из комнаты ожидания"
+                          if state.get("has_waiting_room") else "Телемост не подтвердил вход в звонок")
 
     await snap("3-after-join")
     logger.info("Page URL after verified join: %s", page.url)
@@ -3643,6 +3749,8 @@ async def run_recording_scheduler() -> None:
     while True:
         if not _shutdown_requested:
             try:
+                for candidate in await models.join_recovery_candidates():
+                    await _recover_unowned_join(str(candidate["id"]), candidate["meeting_url"])
                 pending = await models.get_pending_meetings_to_start(
                     within_minutes=config.JOIN_BEFORE_MINUTES + 1
                 )
@@ -3654,8 +3762,8 @@ async def run_recording_scheduler() -> None:
                             mid[:8], meeting.get("start_time"),
                         )
                         await start_recording(mid)
-            except Exception as e:
-                logger.error("Scheduler error: %s", e)
+            except Exception:
+                logger.exception("Recording scheduler failed")
             else:
                 from services.monitor_state import completed
                 completed("recording_scheduler")

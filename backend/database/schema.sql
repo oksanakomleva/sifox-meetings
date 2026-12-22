@@ -110,6 +110,10 @@ CREATE TABLE IF NOT EXISTS meetings (
 ALTER TABLE meetings ADD COLUMN IF NOT EXISTS recording_end_reason TEXT;
 ALTER TABLE meetings ADD COLUMN IF NOT EXISTS recording_ended_at TIMESTAMPTZ;
 ALTER TABLE meetings ADD COLUMN IF NOT EXISTS recording_had_participants BOOLEAN;
+ALTER TABLE meetings ADD COLUMN IF NOT EXISTS join_attempts SMALLINT NOT NULL DEFAULT 0;
+ALTER TABLE meetings ADD COLUMN IF NOT EXISTS join_confirmed BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE meetings ADD COLUMN IF NOT EXISTS join_browser_started BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE meetings ADD COLUMN IF NOT EXISTS scheduled_end TIMESTAMPTZ;
 
 -- Durable deduplication and retry queue for non-blocking incident notifications.
 CREATE TABLE IF NOT EXISTS monitor_alerts (
