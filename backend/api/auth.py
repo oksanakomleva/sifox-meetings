@@ -240,7 +240,7 @@ async def me(user: Annotated[dict, Depends(get_current_user)]):
         "avatar_url": user["avatar_url"],
         "is_admin": user["is_admin"],
         "is_preview": bool(user.get("is_preview")),
-        "mcp_enabled": config.APP_ENV == "staging",
+        "mcp_enabled": config.MCP_ENABLED,
     }
 
 

@@ -1,4 +1,4 @@
-"""Staging-only MCP access: personal OAuth for any agent, personal tokens, aga gateway.
+"""MCP access: personal OAuth for any agent, personal tokens, aga gateway.
 
 Personal: the user approves an agent in the browser (dynamic registration, S256,
 rotating refresh token) or creates a token on the "MCP" page.
@@ -237,8 +237,9 @@ async def authorize(request: Request):
         return error()
     session = await browser_session(request)
     if not session:
-        return HTMLResponse("""<!doctype html><html lang=ru><meta charset=utf-8>
-            <h2>Протоколлер · staging</h2>
+        return HTMLResponse(f"""<!doctype html><html lang=ru><meta charset=utf-8>
+            <h2>Протоколлер</h2>
+            <p>{html.escape(urlsplit(issuer()).netloc)}</p>
             <p>Выйдите из режима предпросмотра и <a href="/login" target="_blank"
             rel="noopener noreferrer">войдите в Протоколлер</a> в новой вкладке.</p>
             Затем вернитесь сюда и обновите страницу.</html>""", headers=PRIVATE)
@@ -248,7 +249,7 @@ async def authorize(request: Request):
     return HTMLResponse(f"""<!doctype html><html lang=ru><meta charset=utf-8>
         <meta name="viewport" content="width=device-width,initial-scale=1">
         <h2>Подключить «{html.escape(name)}» к Протоколлеру?</h2>
-        <p>Staging · {html.escape(session["email"])}</p>
+        <p>{html.escape(urlsplit(issuer()).netloc)} · {html.escape(session["email"])}</p>
         <p>Доступ получит: <b>{html.escape(destination(q["redirect_uri"]))}</b>.
         Название агент указал сам, поэтому проверьте этот адрес. Разрешайте,
         только если вы сами начали подключение.</p>

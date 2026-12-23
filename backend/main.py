@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI):
     # ── Startup ──────────────────────────────────────────────────────────
     await init_db(config.DATABASE_URL)
-    if config.APP_ENV == "staging":
+    if config.MCP_ENABLED:
         from auth.mcp import init_grants
         await init_grants()
 
@@ -160,7 +160,7 @@ app.include_router(extension_router)
 app.include_router(communications_router)
 app.include_router(share_router)
 
-if config.APP_ENV == "staging":
+if config.MCP_ENABLED:
     from api.mcp import router as mcp_router
     from auth.mcp import router as mcp_auth_router
     app.add_middleware(
