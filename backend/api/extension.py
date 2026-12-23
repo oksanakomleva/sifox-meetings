@@ -124,21 +124,8 @@ async def upload_chunk(
     request: Request,
     user: ExtensionUser,
 ):
-    declared = request.headers.get("content-length")
-    try:
-        if declared and int(declared) > 8 * 1024 * 1024:
-            raise HTTPException(413, "Chunk too large")
-    except ValueError as e:
-        raise HTTPException(400, "Invalid Content-Length") from e
-    parts: list[bytes] = []
-    received = 0
-    async for part in request.stream():
-        received += len(part)
-        if received > 8 * 1024 * 1024:
-            raise HTTPException(413, "Chunk too large")
-        parts.append(part)
-    chunk = b"".join(parts)
-    from services.uploads import append_upload_chunk
+    from services.uploads import append_upload_chunk, read_chunk_body
+    chunk = await read_chunk_body(request)
     new_offset = await append_upload_chunk(
         meeting_id,
         recorder_user_id=user["user_id"],

@@ -145,6 +145,10 @@ interface Props {
   onReanalyze?: (meetingId: string) => Promise<unknown>
   onRetranscribe?: (meetingId: string) => Promise<unknown>
   headerAction?: ReactNode
+  // Shown above the completed meetings.
+  notice?: ReactNode
+  // A new value reloads the lists without losing the search and filters.
+  refreshToken?: number
 }
 
 export default function MeetingsView({
@@ -159,6 +163,8 @@ export default function MeetingsView({
   onReanalyze,
   onRetranscribe,
   headerAction,
+  notice,
+  refreshToken = 0,
 }: Props) {
   const [tab, setTab] = useState<'done' | 'upcoming'>('done')
   const [doneMeetings, setDoneMeetings] = useState<Meeting[]>([])
@@ -213,14 +219,14 @@ export default function MeetingsView({
     return () => window.clearTimeout(timer)
     // fetchDone is supplied by the page; changes to filters/reload drive requests.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [search, doneDay, reloadVersion])
+  }, [search, doneDay, reloadVersion, refreshToken])
 
   useEffect(() => {
     setUpcomingLoading(true)
     fetchUpcoming().then(setUpcomingMeetings).catch(e => setError(e.message))
       .finally(() => setUpcomingLoading(false))
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reloadVersion])
+  }, [reloadVersion, refreshToken])
 
   const loadMoreDone = async () => {
     if (!doneHasMore || doneMoreLoading || doneLoading) return
@@ -390,6 +396,7 @@ export default function MeetingsView({
         {/* Завершённые */}
         {tab === 'done' && (
           <>
+            {notice}
             <div style={{ marginBottom: 'var(--space-4)', position: 'relative' }}>
               <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6"
                 style={{ width: 16, height: 16, position: 'absolute', left: 12, top: '50%', transform: 'translateY(-50%)', color: 'var(--color-text-muted)', pointerEvents: 'none' }}>

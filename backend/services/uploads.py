@@ -1,16 +1,18 @@
 """Shared 'save an uploaded recording → create meeting → run pipeline' helper.
 
-Used by both the admin web uploader and the browser extension.
+Used by the web uploader (see web_uploads.py), the admin multipart endpoint and
+the browser extension.
 faster-whisper/ffmpeg decode any accepted container; transcribe_and_analyze
 converts it to mp3 (dropping the source video).
 """
 import asyncio
 import logging
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import HTTPException, UploadFile
+from fastapi import HTTPException, Request, UploadFile
 
 from config import config
 from database import models
@@ -20,6 +22,8 @@ logger = logging.getLogger(__name__)
 
 ALLOWED_AUDIO_SUFFIX = {".webm", ".ogg", ".opus", ".m4a", ".mp4", ".wav", ".mp3"}
 MAX_UPLOAD_BYTES = 500 * 1024 * 1024  # 500 MB
+MAX_CHUNK_BYTES = 8 * 1024 * 1024
+MANUAL_UPLOAD_URL = "upload://manual"
 _UPLOAD_SAVE_TIMEOUT = 5 * 60
 _upload_slots = asyncio.Semaphore(2)
 _chunk_locks: dict[str, asyncio.Lock] = {}
@@ -27,17 +31,19 @@ _MAX_USER_UPLOAD_JOBS = 3
 _MAX_GLOBAL_UPLOAD_JOBS = 20
 
 
-async def _ensure_user_upload_capacity(recorder_user_id: int) -> None:
+async def _ensure_user_upload_capacity(recorder_user_id: int, incoming_bytes: int = 0) -> None:
     if await models.count_all_active_upload_jobs() >= _MAX_GLOBAL_UPLOAD_JOBS:
         raise HTTPException(503, "Очередь обработки заполнена. Повторите загрузку позже.")
     if await models.count_active_upload_jobs(recorder_user_id) >= _MAX_USER_UPLOAD_JOBS:
         raise HTTPException(429, "У вас уже обрабатывается несколько записей. Дождитесь их завершения.")
     used = await models.get_user_uploaded_audio_bytes(recorder_user_id)
     quota = max(1, config.USER_UPLOAD_QUOTA_GB) * 1024 * 1024 * 1024
-    if used >= quota:
+    if used >= quota or used + incoming_bytes > quota:
+        # Only administrators can delete recordings, so don't tell users to do it.
         raise HTTPException(
             413,
-            f"Достигнута квота записей ({config.USER_UPLOAD_QUOTA_GB} ГБ). Удалите старые записи.",
+            f"Файл не помещается в квоту записей ({config.USER_UPLOAD_QUOTA_GB} ГБ, "
+            f"занято {used / 1024 ** 3:.1f} ГБ). Попросите администратора удалить старые записи.",
         )
 
 
@@ -60,23 +66,29 @@ async def _create_upload_meeting(
     source_url: str,
     status: str,
 ) -> str:
-    meeting = await models.upsert_meeting(
-        meeting_url=source_url,
-        title=(title or "Загруженная запись").strip()[:300],
-        start_time=_parse_start_time(started_at),
-        google_event_id=None,
+    # One INSERT with the final status: a row that is 'pending' even briefly can be
+    # picked up by the recording scheduler as a meeting to join.
+    return await models.create_upload_meeting(
+        source_url,
+        (title or "").strip()[:300] or "Загруженная запись",
+        _parse_start_time(started_at),
+        recorder_user_id,
+        status,
     )
-    meeting_id = str(meeting["id"])
-    await models.set_meeting_recorder_user(meeting_id, recorder_user_id)
-    await models.update_meeting_status(meeting_id, status)
-    return meeting_id
 
 
-async def _process_upload(meeting_id: str, audio_path: Path) -> None:
-    from services.recorder import transcribe_and_analyze
+async def _process_upload(
+    meeting_id: str, audio_path: Path, *, discard_if_empty: bool = False,
+) -> None:
+    from services.recorder import EmptyRecordingError, _finalize_no_show, transcribe_and_analyze
     try:
         await transcribe_and_analyze(meeting_id, audio_path, end_time=datetime.now(timezone.utc))
     except Exception as e:  # noqa: BLE001
+        if discard_if_empty and isinstance(e, EmptyRecordingError):
+            # The uploader still has the original file; don't keep a silent copy.
+            logger.info("Upload %s has no speech", meeting_id[:8])
+            await _finalize_no_show(meeting_id)
+            return
         logger.error("Upload processing %s failed: %s", meeting_id[:8], e, exc_info=True)
         await models.update_meeting_status(meeting_id, "error", str(e)[:500])
 
@@ -87,7 +99,7 @@ async def save_upload_and_process(
     title: str | None,
     recorder_user_id: int,
     started_at: str | None = None,
-    source_url: str = "upload://manual",
+    source_url: str = MANUAL_UPLOAD_URL,
 ) -> str:
     """Stream the upload to disk, create a meeting, kick off transcribe→analyze.
     Returns the new meeting_id. Raises HTTPException on bad/oversized input."""
@@ -252,6 +264,24 @@ async def get_chunked_upload_status(
     }
 
 
+async def read_chunk_body(request: Request) -> bytes:
+    """Read one raw chunk without ever buffering more than MAX_CHUNK_BYTES."""
+    declared = request.headers.get("content-length")
+    try:
+        if declared and int(declared) > MAX_CHUNK_BYTES:
+            raise HTTPException(413, "Chunk too large")
+    except ValueError as e:
+        raise HTTPException(400, "Invalid Content-Length") from e
+    parts: list[bytes] = []
+    received = 0
+    async for part in request.stream():
+        received += len(part)
+        if received > MAX_CHUNK_BYTES:
+            raise HTTPException(413, "Chunk too large")
+        parts.append(part)
+    return b"".join(parts)
+
+
 async def append_upload_chunk(
     meeting_id: str,
     *,
@@ -262,7 +292,7 @@ async def append_upload_chunk(
     """Append one idempotent chunk and return the next expected byte offset."""
     if not chunk:
         raise HTTPException(400, "Empty chunk")
-    if len(chunk) > 8 * 1024 * 1024:
+    if len(chunk) > MAX_CHUNK_BYTES:
         raise HTTPException(413, "Chunk too large")
     if offset < 0 or offset > MAX_UPLOAD_BYTES:
         raise HTTPException(400, "Invalid chunk offset")
@@ -309,8 +339,14 @@ async def finish_chunked_upload(
     *,
     recorder_user_id: int,
     total_bytes: int,
+    detect_suffix: Callable[[bytes], str | None] | None = None,
 ) -> None:
-    """Atomically publish a completed part file and start processing it."""
+    """Atomically publish a completed part file and start processing it.
+
+    ``detect_suffix`` marks a user-supplied file: its first bytes must identify a
+    supported container, and the raw size counts towards the owner's quota until
+    the mp3 replaces it. The extension always records webm and omits it.
+    """
     meeting = await models.get_meeting(meeting_id)
     if not meeting:
         raise HTTPException(404, "Upload not found")
@@ -342,7 +378,21 @@ async def finish_chunked_upload(
         if actual > MAX_UPLOAD_BYTES:
             raise HTTPException(413, "Upload too large")
 
-        final_path = Path(config.AUDIO_DIR) / f"{meeting_id}.webm"
+        suffix: str | None = ".webm"
+        if detect_suffix:
+            def _read_head() -> bytes:
+                with part_path.open("rb") as source:
+                    return source.read(4096)
+
+            try:
+                suffix = detect_suffix(await fsio.run_io(_read_head))
+            except (asyncio.TimeoutError, OSError) as e:
+                raise HTTPException(503, "Storage temporarily unavailable") from e
+            if not suffix:
+                raise HTTPException(400, "Файл не похож на аудио или видео")
+            await models.set_meeting_audio_size(meeting_id, actual)
+
+        final_path = Path(config.AUDIO_DIR) / f"{meeting_id}{suffix}"
         try:
             await fsio.run_io(part_path.replace, final_path)
         except (asyncio.TimeoutError, OSError) as e:
@@ -352,7 +402,7 @@ async def finish_chunked_upload(
         from services.recorder import spawn_tracked
         if not spawn_tracked(
             meeting_id,
-            _process_upload(meeting_id, final_path),
+            _process_upload(meeting_id, final_path, discard_if_empty=bool(detect_suffix)),
             name=f"upload-{meeting_id[:8]}",
         ):
             raise HTTPException(409, "This recording is already being processed")

@@ -235,17 +235,6 @@ export const api = {
       request<{ shares: { token: string; url: string; created_at: string; expires_at: string | null }[] }>(`/admin/meetings/${meetingId}/shares`),
     revokeShare: (token: string) =>
       request<void>(`/admin/meetings/share/${token}`, { method: 'DELETE' }),
-    // Upload an external recording (mp4/mp3/…) — multipart, not JSON.
-    uploadRecording: (file: File, title: string) => {
-      const fd = new FormData()
-      fd.append('file', file)
-      if (title) fd.append('title', title)
-      return fetch('/api/admin/recordings/upload', { method: 'POST', credentials: 'include', body: fd })
-        .then(async r => {
-          if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || 'Ошибка загрузки')
-          return r.json() as Promise<{ meeting_id: string; status: string }>
-        })
-    },
     // Invitations
     listInvitations: () =>
       request<{ invitations: import('../types').Invitation[] }>('/admin/invitations'),
