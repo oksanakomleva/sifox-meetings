@@ -45,6 +45,12 @@ const IconExtension = () => (
     <path d="M7 3h3v2.5a1.5 1.5 0 003 0V3h3v3h-2.5a1.5 1.5 0 000 3H17v3h-3v-2.5a1.5 1.5 0 00-3 0V15H7v-3H4.5a1.5 1.5 0 010-3H7V3z"/>
   </svg>
 )
+const IconAgents = () => (
+  <svg className="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6">
+    <rect x="3.5" y="7" width="13" height="9" rx="2"/>
+    <path d="M10 7V3.5M7.5 11v1.5M12.5 11v1.5"/>
+  </svg>
+)
 const IconLogout = () => (
   <svg className="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6">
     <path d="M13 15l4-5-4-5"/>
@@ -128,6 +134,11 @@ export default function Sidebar() {
         <NavLink to="/settings/extension" className={({ isActive }) => isActive ? 'active' : ''}>
           <IconExtension /> Запись в браузере
         </NavLink>
+        {user?.mcp_enabled && !user.is_preview && (
+          <NavLink to="/settings/agents" className={({ isActive }) => isActive ? 'active' : ''}>
+            <IconAgents /> ИИ-агенты
+          </NavLink>
+        )}
 
         {user?.is_admin && (
           <>

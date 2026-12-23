@@ -162,6 +162,12 @@ class Config(BaseSettings):
     # (0=left, 1=right). Flip via env if speakers come out swapped.
     MEGAFON_YOU_CHANNEL: int = 0
 
+    # ── MCP gateway "aga" (staging only for now) ──────────────────────────
+    # Both must be set, differ and have 32+ characters; otherwise the channel is off.
+    # The token identifies the gateway; the secret signs the per-user JWT (HS256).
+    MCP_AGA_TOKEN: str = ""
+    MCP_AGA_JWT_SECRET: str = ""
+
     # ── E2E Testing ───────────────────────────────────────────────────────
     TEST_API_KEY: str | None = None          # static key for automated E2E tests
     TEST_MEETING_URL: str | None = None      # permanent Telemost room URL

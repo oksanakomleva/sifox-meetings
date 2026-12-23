@@ -165,7 +165,7 @@ if config.APP_ENV == "staging":
     from auth.mcp import router as mcp_auth_router
     app.add_middleware(
         RequestBodyLimitMiddleware,
-        paths={"/mcp", "/oauth/register", "/oauth/authorize", "/oauth/token"},
+        paths={"/mcp", "/oauth/register", "/oauth/authorize", "/oauth/token", "/api/mcp/tokens"},
         max_bytes=32 * 1024,
     )
     app.include_router(mcp_auth_router)
