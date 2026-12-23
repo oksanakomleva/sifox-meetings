@@ -176,7 +176,7 @@ async def rpc(request: Request):
     return reply(result(data) if data is not None else result(error="Meeting not found"))
 
 
-# ── "ИИ-агенты" page ─────────────────────────────────────────────────────────
+# ── "MCP" page ─────────────────────────────────────────────────────────
 
 class NewToken(BaseModel):
     name: str = Field(min_length=1, max_length=80)
