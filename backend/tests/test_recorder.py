@@ -711,6 +711,12 @@ class _JoinPage(_JoinSurface):
 
 
 class TestTelemostThreeJoin:
+    def test_media_dismissal_does_not_click_browser_launcher_during_join(self):
+        launcher = _JoinElement()
+        page = _JoinPage(selector_elements={"button:has-text('Продолжить')": [launcher]})
+        asyncio.run(recorder._dismiss_media_modals(page, exclude_browser_launcher=True))
+        assert not launcher.clicked
+
     def test_uses_explicit_browser_control_without_forcing_click(self):
         page = _JoinPage()
         control = _JoinElement()
@@ -733,21 +739,27 @@ class TestTelemostThreeJoin:
         assert "переход в приложение" not in failure({"has_visible_prejoin": True}, True)
         assert "организатор" in failure({"has_waiting_room": True}, True).lower()
 
-    def test_stay_in_browser_only_uses_the_explicit_web_choice(self):
+    def test_handoff_waits_after_native_app_attempt_and_retries_once(self, monkeypatch):
         page = _JoinPage()
-        stay = _JoinElement()
-        stay.click = AsyncMock()
-
-        def role(role, *, name):
-            assert role == "button"
-            assert name.fullmatch("Остаться в браузере")
-            assert name.fullmatch("Stay in the browser")
-            assert not name.fullmatch("Открыть в приложении")
-            return _JoinLocator([stay])
-
-        page.get_by_role = role
-        assert asyncio.run(recorder._continue_telemost_in_browser(page, stay=True))
-        stay.click.assert_awaited_once_with(timeout=3_000)
+        handoff = recorder._TelemostBrowserHandoff(0)
+        click = AsyncMock(return_value=True)
+        monkeypatch.setattr(recorder, "_continue_telemost_in_browser", click)
+        handoff.observe({"url": "telemost://example"}, 5)
+        ready = handoff.next_click_at
+        asyncio.run(handoff.step(page, {}, 10))
+        click.assert_not_awaited()
+        asyncio.run(handoff.step(page, {"has_visible_prejoin": True}, ready))
+        click.assert_not_awaited()
+        asyncio.run(handoff.step(page, {"has_waiting_room": True}, ready))
+        click.assert_not_awaited()
+        asyncio.run(handoff.step(page, {}, ready))
+        click.assert_awaited_once_with(page)
+        deadline = handoff.next_click_at
+        asyncio.run(handoff.step(page, {}, deadline - 1))
+        click.assert_awaited_once()
+        asyncio.run(handoff.step(page, {}, deadline))
+        asyncio.run(handoff.step(page, {}, handoff.next_click_at))
+        assert click.await_count == 2
 
     @pytest.mark.parametrize("use_iframe", [False, True])
     def test_guest_name_enables_join_after_validation(self, use_iframe):
