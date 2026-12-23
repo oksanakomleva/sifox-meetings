@@ -671,6 +671,9 @@ class _JoinElement:
     async def fill(self, value, **kwargs):
         self.value = value
 
+    async def input_value(self, **kwargs):
+        return self.value
+
 
 class _JoinLocator:
     def __init__(self, elements=()):
@@ -708,6 +711,44 @@ class _JoinPage(_JoinSurface):
 
 
 class TestTelemostThreeJoin:
+    @pytest.mark.parametrize("use_iframe", [False, True])
+    def test_guest_name_enables_join_after_validation(self, use_iframe):
+        name = _JoinElement()
+        join = _JoinElement()
+        unrelated_text = _JoinElement()
+        validated = False
+        options = []
+
+        async def enabled():
+            return name.value == "Protocaller" and validated
+
+        async def click(**kwargs):
+            assert await enabled()
+            options.append(kwargs)
+
+        join.is_enabled = enabled
+        join.click = click
+        form = {"input[name='name']": [name],
+                "button[data-testid='enter-conference-button']": [join]}
+        if use_iframe:
+            page = _JoinPage(
+                frames=[_JoinSurface("https://telemost.yandex.ru/private-join/test",
+                                     selector_elements=form)],
+                selector_elements={"input[type='text']": [unrelated_text]},
+            )
+        else:
+            page = _JoinPage(selector_elements=form)
+
+        assert asyncio.run(_click_visible_join_button(page)) is None
+        assert name.value == "Protocaller"
+        assert unrelated_text.value is None
+        assert not options
+        validated = True
+        name.fill = AsyncMock(side_effect=AssertionError("must not reset validation"))
+        assert asyncio.run(_click_visible_join_button(page, retry=True))
+        name.fill.assert_not_awaited()
+        assert options == [{"timeout": 5_000}]
+
     @pytest.mark.parametrize("retry", [False, True])
     def test_late_guest_form_gets_name_before_join(self, retry):
         page = _JoinPage()

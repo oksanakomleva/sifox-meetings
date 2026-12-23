@@ -2301,9 +2301,10 @@ async def _ensure_prejoin_camera_off(page) -> bool:
     return False
 
 
-async def _fill_guest_name(page, name: str = "Protocaller") -> str | None:
+async def _fill_guest_name(page, name: str = "Protocaller", *, on_surface=None) -> str | None:
     """Fill the visible anonymous name field in either Telemost layout."""
-    for surface_label, surface in _telemost_join_surfaces(page):
+    surfaces = [on_surface] if on_surface is not None else _telemost_join_surfaces(page)
+    for surface_label, surface in surfaces:
         for selector in _GUEST_NAME_SELECTORS:
             try:
                 inputs = surface.locator(selector)
@@ -2311,12 +2312,13 @@ async def _fill_guest_name(page, name: str = "Protocaller") -> str | None:
                     field = inputs.nth(index)
                     if not await field.is_visible(timeout=1_500):
                         continue
-                    await field.fill(name, timeout=3_000)
-                    logger.info(
-                        "Name filled via selector %s on %s",
-                        selector,
-                        surface_label,
-                    )
+                    if await field.input_value(timeout=1_500) != name:
+                        await field.fill(name, timeout=3_000)
+                        logger.info(
+                            "Name filled via selector %s on %s",
+                            selector,
+                            surface_label,
+                        )
                     return f"{surface_label}: {selector}"
             except Exception:
                 continue
@@ -2326,6 +2328,7 @@ async def _fill_guest_name(page, name: str = "Protocaller") -> str | None:
 async def _click_visible_join_button(page, *, retry: bool = False) -> str | None:
     """Click a real visible meeting-join control, never the account Login button."""
     for surface_label, surface in _telemost_join_surfaces(page):
+        prepared = False
         for selector in _JOIN_BUTTON_SELECTORS:
             try:
                 buttons = surface.locator(selector)
@@ -2334,6 +2337,12 @@ async def _click_visible_join_button(page, *, retry: bool = False) -> str | None
                     button = buttons.nth(index)
                     if not await button.is_visible():
                         continue
+                    # Some Telemost guest forms enable Join only after input.
+                    # Prepare the visible form first; the bounded outer loop
+                    # checks again if validation doesn't enable it immediately.
+                    if not prepared:
+                        await _fill_guest_name(page, on_surface=(surface_label, surface))
+                        prepared = True
                     try:
                         if not await button.is_enabled():
                             logger.info(
@@ -2345,12 +2354,6 @@ async def _click_visible_join_button(page, *, retry: bool = False) -> str | None
                         # Old Playwright fakes/builds may not expose is_enabled;
                         # a normal click still provides an actionability check.
                         pass
-                    # The guest iframe can mount after the initial page setup.
-                    # Fill its name only once an actionable Join control exists;
-                    # otherwise an early lookup can miss the form and a later
-                    # successful click admits the recorder as the default Guest.
-                    if not await _fill_guest_name(page):
-                        logger.warning("Could not fill guest name before Telemost join")
                     # Do not force this click.  Telemost 3 can render the button
                     # below onboarding/device overlays; force=True reports
                     # success while the application ignores the blocked action.
