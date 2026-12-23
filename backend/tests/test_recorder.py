@@ -792,6 +792,51 @@ class _JoinPage(_JoinSurface):
 
 
 class TestTelemostThreeJoin:
+    @pytest.mark.parametrize("shell", [{}, {"has_leave": True, "has_mic": True}])
+    def test_guest_onboarding_is_dismissed_before_form_is_visible(self, shell):
+        acknowledgement = _JoinElement(hide_on_click=True)
+        shell_button = _JoinElement(hide_on_click=True)
+        unrelated = _JoinElement(hide_on_click=True)
+        frame = _JoinSurface(
+            "https://telemost.yandex.ru/private-join/test",
+            selector_elements={
+                recorder._GUEST_ACK_SELECTOR: [acknowledgement],
+                "button:has-text('Закрыть')": [unrelated],
+            },
+        )
+        page = _JoinPage(
+            frames=[frame], state=shell,
+            selector_elements={recorder._GUEST_ACK_SELECTOR: [shell_button]},
+        )
+
+        async def inspect_frame(_script):
+            if acknowledgement.clicked:
+                return {"has_join": True, "has_name_input": True}
+            return {"labels": ["  \u00a0понятно"]}
+
+        frame.evaluate = inspect_frame
+        frame.wait_for_timeout = AsyncMock()
+        assert not asyncio.run(_telemost_call_state(page))["has_visible_prejoin"]
+        state = asyncio.run(recorder._probe_telemost_admission(page))
+        assert acknowledgement.clicked
+        assert state["has_visible_prejoin"] and state["has_join"] and state["has_name_input"]
+        assert not _is_join_confirmed(state)
+        assert not shell_button.clicked and not unrelated.clicked
+
+    @pytest.mark.parametrize("state", [
+        {"has_waiting_room": True}, {"ended": True}, {"has_leave": True},
+        {"has_join": True, "has_name_input": True},
+    ])
+    def test_pre_form_acknowledgement_does_not_touch_other_admission_states(self, state):
+        acknowledgement = _JoinElement()
+        frame = _JoinSurface(
+            "https://telemost.yandex.ru/private-join/test",
+            selector_elements={recorder._GUEST_ACK_SELECTOR: [acknowledgement]},
+            state=state,
+        )
+        asyncio.run(recorder._probe_telemost_admission(_JoinPage(frames=[frame])))
+        assert not acknowledgement.clicked
+
     def test_media_dismissal_does_not_click_browser_launcher_during_join(self):
         launcher = _JoinElement()
         page = _JoinPage(selector_elements={"button:has-text('Продолжить')": [launcher]})
