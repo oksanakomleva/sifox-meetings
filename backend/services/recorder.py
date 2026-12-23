@@ -2050,6 +2050,12 @@ _JOIN_OVERLAY_SELECTORS = (
     "button[aria-label*='Закрыть' i]",
 )
 
+# Exact label. Telemost nests button text (button > div > span > div), and
+# :text-is() alone only looks at the element's own text nodes.
+_GUEST_ACK_SELECTOR = (
+    "button:text-is('Понятно'), button:has(:text-is('Понятно'))"
+)
+
 _GUEST_NAME_SELECTORS = (
     "input[placeholder*='имя']",
     "input[placeholder*='name']",
@@ -2305,7 +2311,7 @@ async def _telemost_call_state(page) -> dict:
     return combined
 
 
-async def _dismiss_join_overlays(page) -> bool:
+async def _dismiss_join_overlays(page, *, only_guest_ack: bool = False) -> bool:
     """Dismiss the bounded chain of Telemost onboarding/media popups.
 
     Telemost 3 currently shows the product tour followed by two consecutive
@@ -2314,16 +2320,17 @@ async def _dismiss_join_overlays(page) -> bool:
     its click never reaches the application.
     """
     dismissed_any = False
+    selectors = (_GUEST_ACK_SELECTOR,) if only_guest_ack else _JOIN_OVERLAY_SELECTORS
     for _ in range(5):
         dismissed_this_pass = False
-        for selector in _JOIN_OVERLAY_SELECTORS:
+        for selector in selectors:
             try:
                 buttons = page.locator(selector)
                 for index in range(min(await buttons.count(), 5)):
                     button = buttons.nth(index)
                     if not await button.is_visible():
                         continue
-                    await button.click(force=True, timeout=3_000)
+                    await button.click(force=not only_guest_ack, timeout=3_000)
                     logger.info("Dismissed Telemost join overlay via %s", selector)
                     await page.wait_for_timeout(500)
                     dismissed_any = True
@@ -2336,6 +2343,24 @@ async def _dismiss_join_overlays(page) -> bool:
         if not dismissed_this_pass:
             break
     return dismissed_any
+
+
+async def _probe_telemost_admission(page) -> dict:
+    """Clear guest onboarding that hides the join form, then probe the call."""
+    for label, surface in _telemost_join_surfaces(page):
+        if label != "private-join iframe":
+            continue
+        # Judge the iframe by its own controls: the page behind it can already
+        # show an end-call button before the guest has joined.
+        try:
+            own = await _telemost_surface_state(surface)
+        except Exception:
+            continue
+        if not any(own.get(key) for key in (
+                "has_join", "has_name_input", "has_waiting_room", "ended",
+                "has_leave", "in_call_signal_count")):
+            await _dismiss_join_overlays(surface, only_guest_ack=True)
+    return await _telemost_call_state(page)
 
 
 async def _prepare_join_surfaces(page) -> bool:
@@ -2531,7 +2556,7 @@ async def _join_meeting(
         await page.wait_for_timeout(min(3_000, max(250, int(remaining * 1_000))))
         probe += 1
         try:
-            state = await _telemost_call_state(page)
+            state = await _probe_telemost_admission(page)
         except Exception as exc:
             state = {"probe_error": f"{type(exc).__name__}: {exc}"}
         logger.info("Telemost post-join probe %d: %s", probe, state)
