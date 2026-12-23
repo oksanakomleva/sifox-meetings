@@ -136,7 +136,7 @@ export default function Sidebar() {
         </NavLink>
         {user?.mcp_enabled && !user.is_preview && (
           <NavLink to="/settings/agents" className={({ isActive }) => isActive ? 'active' : ''}>
-            <IconAgents /> ИИ-агенты
+            <IconAgents /> MCP
           </NavLink>
         )}
 

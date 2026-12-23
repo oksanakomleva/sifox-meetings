@@ -1,7 +1,7 @@
 """Staging-only MCP access: personal OAuth for any agent, personal tokens, aga gateway.
 
 Personal: the user approves an agent in the browser (dynamic registration, S256,
-rotating refresh token) or creates a token on the "ИИ-агенты" page.
+rotating refresh token) or creates a token on the "MCP" page.
 aga: a shared service token plus a short-lived HS256 JWT naming the end user.
 """
 import base64
@@ -251,7 +251,7 @@ async def authorize(request: Request):
         и фрагменты расшифровок. Без записи и изменений.</p>
         <p>Доступ продлевается, пока агентом пользуются, и отключается после
         {CONNECTION_DAYS} дней без использования. Отключить его раньше можно
-        в Протоколлере на странице «ИИ-агенты». Выход из аккаунта его не отключает.</p>
+        в Протоколлере на странице «MCP». Выход из аккаунта его не отключает.</p>
         <form method="post" action="/oauth/authorize">
         <input type="hidden" name="ticket" value="{html.escape(ticket)}">
         <button name="decision" value="allow">Разрешить чтение</button>

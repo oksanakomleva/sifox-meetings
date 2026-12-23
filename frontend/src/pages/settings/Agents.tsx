@@ -73,7 +73,7 @@ export default function Agents() {
     <div className="main-content">
       <div className="page-header">
         <div>
-          <h1 className="page-title">ИИ-агенты</h1>
+          <h1 className="page-title">MCP</h1>
           <p className="page-subtitle">
             Поиск по вашим встречам из ChatGPT, Claude, Cursor и других агентов с поддержкой MCP
           </p>
