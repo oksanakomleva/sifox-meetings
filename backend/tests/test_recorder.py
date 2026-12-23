@@ -733,6 +733,22 @@ class TestTelemostThreeJoin:
         assert "переход в приложение" not in failure({"has_visible_prejoin": True}, True)
         assert "организатор" in failure({"has_waiting_room": True}, True).lower()
 
+    def test_stay_in_browser_only_uses_the_explicit_web_choice(self):
+        page = _JoinPage()
+        stay = _JoinElement()
+        stay.click = AsyncMock()
+
+        def role(role, *, name):
+            assert role == "button"
+            assert name.fullmatch("Остаться в браузере")
+            assert name.fullmatch("Stay in the browser")
+            assert not name.fullmatch("Открыть в приложении")
+            return _JoinLocator([stay])
+
+        page.get_by_role = role
+        assert asyncio.run(recorder._continue_telemost_in_browser(page, stay=True))
+        stay.click.assert_awaited_once_with(timeout=3_000)
+
     @pytest.mark.parametrize("use_iframe", [False, True])
     def test_guest_name_enables_join_after_validation(self, use_iframe):
         name = _JoinElement()

@@ -2029,6 +2029,9 @@ _GUEST_NAME_SELECTORS = (
 _TELEMOST_BROWSER_CONTINUE = re.compile(
     r"^\s*(?:Продолжить в браузере|Continue in browser)\s*$", re.IGNORECASE
 )
+_TELEMOST_BROWSER_STAY = re.compile(
+    r"^\s*(?:Остаться в браузере|Stay in (?:the )?browser)\s*$", re.IGNORECASE
+)
 
 
 def _telemost_admission_failure(state: dict, native_handoff: bool) -> str:
@@ -2039,15 +2042,17 @@ def _telemost_admission_failure(state: dict, native_handoff: bool) -> str:
     return "Телемост не подтвердил вход в звонок"
 
 
-async def _continue_telemost_in_browser(page) -> bool:
+async def _continue_telemost_in_browser(page, *, stay: bool = False) -> bool:
     """Activate only the explicit browser option, without forcing blocked clicks."""
     try:
-        controls = page.get_by_role("button", name=_TELEMOST_BROWSER_CONTINUE)
+        controls = page.get_by_role(
+            "button", name=_TELEMOST_BROWSER_STAY if stay else _TELEMOST_BROWSER_CONTINUE
+        )
         for index in range(min(await controls.count(), 3)):
             control = controls.nth(index)
             if await control.is_visible():
                 await control.click(timeout=3_000)
-                logger.info("Activated Telemost's Continue in browser control")
+                logger.info("Activated Telemost browser option (stay=%s)", stay)
                 return True
     except Exception as exc:
         logger.info("Telemost browser option was not actionable: %s", type(exc).__name__)
@@ -2448,22 +2453,35 @@ async def _join_meeting(
     # instead of rendering the form. Observe the request, never follow it.
     native_handoff = False
 
-    def observe_handoff(request):
+    def observe_handoff(event):
         nonlocal native_handoff
-        if request.is_navigation_request() and request.url.startswith("telemost:"):
+        if event.get("url", "").startswith("telemost:"):
             native_handoff = True
 
     async def continue_in_browser():
-        page.on("request", observe_handoff)
+        # Chromium does not emit Playwright's normal network event for this
+        # external navigation. Observe the navigation event without handling it.
+        session = None
+        try:
+            session = await asyncio.wait_for(page.context.new_cdp_session(page), timeout=2)
+            session.on("Page.frameRequestedNavigation", observe_handoff)
+            await asyncio.wait_for(session.send("Page.enable"), timeout=2)
+        except Exception as exc:
+            logger.debug("Telemost handoff diagnostics unavailable: %s", type(exc).__name__)
         try:
             activated = await _continue_telemost_in_browser(page)
             if activated:
                 await page.wait_for_timeout(1_000)
             return activated
         finally:
-            page.remove_listener("request", observe_handoff)
+            if session is not None:
+                try:
+                    await asyncio.wait_for(session.detach(), timeout=2)
+                except Exception:
+                    pass
 
     browser_option_used = await continue_in_browser()
+    browser_stay_used = await _continue_telemost_in_browser(page, stay=True)
 
     # Telemost 3 shows a product-onboarding modal above the anonymous join
     # iframe in every fresh browser profile.  Dismiss it before looking for the
@@ -2536,6 +2554,8 @@ async def _join_meeting(
         # can make the browser option available after the initial lookup.
         if not browser_option_used and not state.get("has_visible_prejoin"):
             browser_option_used = await continue_in_browser()
+        if not browser_stay_used and not state.get("has_visible_prejoin"):
+            browser_stay_used = await _continue_telemost_in_browser(page, stay=True)
 
         if (
             time.monotonic() - last_click_at
