@@ -2458,29 +2458,19 @@ async def _join_meeting(
         if event.get("url", "").startswith("telemost:"):
             native_handoff = True
 
-    async def continue_in_browser():
-        # Chromium does not emit Playwright's normal network event for this
-        # external navigation. Observe the navigation event without handling it.
-        session = None
-        try:
-            session = await asyncio.wait_for(page.context.new_cdp_session(page), timeout=2)
-            session.on("Page.frameRequestedNavigation", observe_handoff)
-            await asyncio.wait_for(session.send("Page.enable"), timeout=2)
-        except Exception as exc:
-            logger.debug("Telemost handoff diagnostics unavailable: %s", type(exc).__name__)
-        try:
-            activated = await _continue_telemost_in_browser(page)
-            if activated:
-                await page.wait_for_timeout(1_000)
-            return activated
-        finally:
-            if session is not None:
-                try:
-                    await asyncio.wait_for(session.detach(), timeout=2)
-                except Exception:
-                    pass
+    # Keep observing throughout admission: the external navigation can arrive
+    # seconds after the click. The page owns this session and closes it on exit.
+    handoff_session = None
+    try:
+        handoff_session = await asyncio.wait_for(page.context.new_cdp_session(page), timeout=2)
+        handoff_session.on("Page.frameRequestedNavigation", observe_handoff)
+        await asyncio.wait_for(handoff_session.send("Page.enable"), timeout=2)
+    except Exception as exc:
+        logger.debug("Telemost handoff diagnostics unavailable: %s", type(exc).__name__)
 
-    browser_option_used = await continue_in_browser()
+    browser_option_used = await _continue_telemost_in_browser(page)
+    if browser_option_used:
+        await page.wait_for_timeout(1_000)
     browser_stay_used = await _continue_telemost_in_browser(page, stay=True)
 
     # Telemost 3 shows a product-onboarding modal above the anonymous join
@@ -2553,7 +2543,7 @@ async def _join_meeting(
         # A delayed launcher (or an onboarding overlay that has just cleared)
         # can make the browser option available after the initial lookup.
         if not browser_option_used and not state.get("has_visible_prejoin"):
-            browser_option_used = await continue_in_browser()
+            browser_option_used = await _continue_telemost_in_browser(page)
         if not browser_stay_used and not state.get("has_visible_prejoin"):
             browser_stay_used = await _continue_telemost_in_browser(page, stay=True)
 
@@ -2568,6 +2558,11 @@ async def _join_meeting(
         await snap("3-join-failed")
         raise JoinFailure(_telemost_admission_failure(state, native_handoff))
 
+    if handoff_session is not None:
+        try:
+            await asyncio.wait_for(handoff_session.detach(), timeout=2)
+        except Exception:
+            pass
     await snap("3-after-join")
     logger.info("Page URL after verified join: %s", page.url)
 
