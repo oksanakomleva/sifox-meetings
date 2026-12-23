@@ -711,6 +711,28 @@ class _JoinPage(_JoinSurface):
 
 
 class TestTelemostThreeJoin:
+    def test_uses_explicit_browser_control_without_forcing_click(self):
+        page = _JoinPage()
+        control = _JoinElement()
+        control.click = AsyncMock()
+
+        def role(role, *, name):
+            assert role == "button"
+            assert name.fullmatch("Продолжить в браузере")
+            assert name.fullmatch("Continue in browser")
+            assert not name.fullmatch("Открыть в приложении")
+            return _JoinLocator([_JoinElement(visible=False), control])
+
+        page.get_by_role = role
+        assert asyncio.run(recorder._continue_telemost_in_browser(page))
+        control.click.assert_awaited_once_with(timeout=3_000)
+
+    def test_native_handoff_is_reported_separately_from_waiting_room(self):
+        failure = recorder._telemost_admission_failure
+        assert "переход в приложение" in failure({}, True)
+        assert "переход в приложение" not in failure({"has_visible_prejoin": True}, True)
+        assert "организатор" in failure({"has_waiting_room": True}, True).lower()
+
     @pytest.mark.parametrize("use_iframe", [False, True])
     def test_guest_name_enables_join_after_validation(self, use_iframe):
         name = _JoinElement()

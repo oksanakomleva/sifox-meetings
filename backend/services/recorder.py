@@ -2026,6 +2026,33 @@ _GUEST_NAME_SELECTORS = (
     "input[type='text']",
 )
 
+_TELEMOST_BROWSER_CONTINUE = re.compile(
+    r"^\s*(?:Продолжить в браузере|Continue in browser)\s*$", re.IGNORECASE
+)
+
+
+def _telemost_admission_failure(state: dict, native_handoff: bool) -> str:
+    if state.get("has_waiting_room"):
+        return "Организатор не подтвердил вход из комнаты ожидания"
+    if native_handoff and not state.get("has_visible_prejoin"):
+        return "Телемост открыл переход в приложение; гостевая форма в браузере не появилась"
+    return "Телемост не подтвердил вход в звонок"
+
+
+async def _continue_telemost_in_browser(page) -> bool:
+    """Activate only the explicit browser option, without forcing blocked clicks."""
+    try:
+        controls = page.get_by_role("button", name=_TELEMOST_BROWSER_CONTINUE)
+        for index in range(min(await controls.count(), 3)):
+            control = controls.nth(index)
+            if await control.is_visible():
+                await control.click(timeout=3_000)
+                logger.info("Activated Telemost's Continue in browser control")
+                return True
+    except Exception as exc:
+        logger.info("Telemost browser option was not actionable: %s", type(exc).__name__)
+    return False
+
 
 def _telemost_join_surfaces(page) -> list[tuple[str, object]]:
     """Return current guest-join DOM surfaces, preferring Telemost 3's iframe.
@@ -2417,20 +2444,26 @@ async def _join_meeting(
             page_title = f"<unavailable: {type(exc).__name__}>"
         logger.info("Page title: %s", page_title)
 
-    # Fresh anonymous sessions sometimes show an app handoff page first.
-    try:
-        continue_buttons = page.locator(
-            "button:has-text('Продолжить в браузере')"
-        )
-        for index in range(min(await continue_buttons.count(), 3)):
-            button = continue_buttons.nth(index)
-            if await button.is_visible():
-                await button.click(force=True, timeout=3_000)
-                logger.info("Continued to Telemost in browser")
+    # The launcher can accept a click but ask the OS to open the native app
+    # instead of rendering the form. Observe the request, never follow it.
+    native_handoff = False
+
+    def observe_handoff(request):
+        nonlocal native_handoff
+        if request.is_navigation_request() and request.url.startswith("telemost:"):
+            native_handoff = True
+
+    async def continue_in_browser():
+        page.on("request", observe_handoff)
+        try:
+            activated = await _continue_telemost_in_browser(page)
+            if activated:
                 await page.wait_for_timeout(1_000)
-                break
-    except Exception:
-        pass
+            return activated
+        finally:
+            page.remove_listener("request", observe_handoff)
+
+    browser_option_used = await continue_in_browser()
 
     # Telemost 3 shows a product-onboarding modal above the anonymous join
     # iframe in every fresh browser profile.  Dismiss it before looking for the
@@ -2499,6 +2532,11 @@ async def _join_meeting(
                 waiting_logged = True
             continue
 
+        # A delayed launcher (or an onboarding overlay that has just cleared)
+        # can make the browser option available after the initial lookup.
+        if not browser_option_used and not state.get("has_visible_prejoin"):
+            browser_option_used = await continue_in_browser()
+
         if (
             time.monotonic() - last_click_at
             >= max(3, config.TELEMOST_JOIN_RETRY_SEC)
@@ -2508,8 +2546,7 @@ async def _join_meeting(
                 last_click_at = time.monotonic()
     else:
         await snap("3-join-failed")
-        raise JoinFailure("Организатор не подтвердил вход из комнаты ожидания"
-                          if state.get("has_waiting_room") else "Телемост не подтвердил вход в звонок")
+        raise JoinFailure(_telemost_admission_failure(state, native_handoff))
 
     await snap("3-after-join")
     logger.info("Page URL after verified join: %s", page.url)
