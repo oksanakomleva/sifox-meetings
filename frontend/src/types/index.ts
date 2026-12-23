@@ -21,8 +21,19 @@ export interface User {
   avatar_url: string | null
   is_admin: boolean
   is_preview?: boolean
+  mcp_enabled?: boolean
   is_active?: boolean
   last_login?: string | null
+}
+
+// ── AI agents (MCP) ──────────────────────────────────────────────────────────
+export interface McpConnection {
+  id: number
+  kind: 'oauth' | 'token'
+  name: string
+  created_at: string
+  last_used_at: string | null
+  expires_at: string
 }
 
 // ── Communications (Mattermost / Gmail) ──────────────────────────────────────

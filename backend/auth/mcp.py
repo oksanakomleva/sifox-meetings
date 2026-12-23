@@ -1,11 +1,19 @@
-"""Staging-only OAuth bridge: existing Sifox login, ChatGPT public client, S256."""
+"""Staging-only MCP access: personal OAuth for any agent, personal tokens, aga gateway.
+
+Personal: the user approves an agent in the browser (dynamic registration, S256,
+rotating refresh token) or creates a token on the "ИИ-агенты" page.
+aga: a shared service token plus a short-lived HS256 JWT naming the end user.
+"""
 import base64
 import hashlib
+import hmac
 import html
 import re
 import secrets
-from urllib.parse import parse_qsl, urlencode
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
+from authlib.jose import JsonWebToken
+from authlib.jose.errors import JoseError
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from itsdangerous import BadSignature, URLSafeTimedSerializer
@@ -15,10 +23,22 @@ from database import models
 from database.connection import get_pool
 
 router = APIRouter(include_in_schema=False)
-REDIRECT = "https://chatgpt.com/connector_platform_oauth_redirect"
+CHATGPT_REDIRECT = "https://chatgpt.com/connector_platform_oauth_redirect"
 # Pinned public client metadata: never fetch arbitrary client-supplied URLs.
 CHATGPT_CLIENT = "https://chatgpt.com/oauth/client.json"
 SCOPE = "meetings:read"
+USER_HEADER = "X-Protocaller-User"
+SERVICE_ISSUER = "aga"
+SERVICE_JWT_MAX_SECONDS = 300
+CLOCK_SKEW_SECONDS = 30
+ACCESS_SECONDS = 3600
+CONNECTION_DAYS = 90  # extended by every refresh
+TOKEN_PREFIX = "pcl_"
+MAX_TOKENS = 20
+LOOPBACK = {"localhost", "127.0.0.1", "::1"}
+# Native agents use their own schemes (cursor://, vscode://); these never belong to one.
+BLOCKED_SCHEMES = {"javascript", "data", "vbscript", "file", "blob", "about", "filesystem",
+                   "view-source", "ftp", "ws", "wss", "mailto", "tel", "intent"}
 PRIVATE = {"Cache-Control": "no-store", "Referrer-Policy": "same-origin",
            "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"}
 
@@ -42,17 +62,30 @@ def error(name="invalid_request"):
 async def init_grants():
     pool = await get_pool()
     await pool.execute("""
-        CREATE TABLE IF NOT EXISTS mcp_grants (
-            digest TEXT PRIMARY KEY,
-            session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-            client_id TEXT NOT NULL,
-            audience TEXT NOT NULL,
+        CREATE TABLE IF NOT EXISTS mcp_access (
+            id BIGSERIAL PRIMARY KEY,
+            user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL CHECK (kind IN ('oauth', 'token')),
+            name TEXT NOT NULL,
+            client_id TEXT,
+            redirect_uri TEXT,
+            code_digest TEXT UNIQUE,
             challenge TEXT,
-            expires_at TIMESTAMPTZ NOT NULL
+            token_digest TEXT UNIQUE,
+            token_expires_at TIMESTAMPTZ,
+            refresh_digest TEXT UNIQUE,
+            spent_refresh_digest TEXT,
+            refreshed_at TIMESTAMPTZ,
+            expires_at TIMESTAMPTZ NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            last_used_at TIMESTAMPTZ
         );
-        CREATE INDEX IF NOT EXISTS mcp_grants_session ON mcp_grants(session_id);
+        CREATE INDEX IF NOT EXISTS mcp_access_user ON mcp_access(user_id);
+        CREATE INDEX IF NOT EXISTS mcp_access_spent ON mcp_access(spent_refresh_digest);
     """)
 
+
+# ── Discovery ────────────────────────────────────────────────────────────────
 
 @router.get("/.well-known/oauth-protected-resource/mcp")
 @router.get("/.well-known/oauth-protected-resource")
@@ -61,52 +94,117 @@ async def protected_resource():
             "scopes_supported": [SCOPE], "bearer_methods_supported": ["header"]}
 
 
+@router.get("/.well-known/oauth-authorization-server/mcp")
 @router.get("/.well-known/oauth-authorization-server")
 async def metadata():
     return {"issuer": issuer(), "authorization_endpoint": issuer() + "/oauth/authorize",
             "token_endpoint": issuer() + "/oauth/token",
             "registration_endpoint": issuer() + "/oauth/register",
-            "client_id_metadata_document_supported": True,
+            # URL client IDs would make us fetch client-supplied URLs; agents register instead.
+            "client_id_metadata_document_supported": False,
             "authorization_response_iss_parameter_supported": True,
-            "grant_types_supported": ["authorization_code"], "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code", "refresh_token"],
+            "response_types_supported": ["code"],
             "token_endpoint_auth_methods_supported": ["none"],
             "code_challenge_methods_supported": ["S256"], "scopes_supported": [SCOPE]}
 
+
+@router.get("/.well-known/{path:path}")
+async def unknown_metadata(path: str):
+    # Otherwise the SPA fallback answers 200 with HTML and breaks agents' discovery.
+    return JSONResponse({"error": "not_found"}, 404)
+
+
+# ── Personal OAuth ───────────────────────────────────────────────────────────
 
 def signer(purpose):
     return URLSafeTimedSerializer(config.SECRET_KEY, salt="mcp-" + purpose,
                                   signer_kwargs={"digest_method": hashlib.sha256})
 
 
+def allowed_redirect(uri):
+    """HTTPS, loopback HTTP, or a native application's own scheme."""
+    if (not isinstance(uri, str) or not re.fullmatch(r"[\x21-\x7e]{1,500}", uri)
+            or re.search(r"[\\#<>\"]", uri)):
+        return False
+    try:
+        parts = urlsplit(uri)
+        parts.port
+    except ValueError:
+        return False
+    if "@" in parts.netloc or not re.match(r"[A-Za-z][A-Za-z0-9+.-]*:", uri):
+        return False
+    if parts.scheme == "https":
+        return bool(parts.hostname)
+    if parts.scheme == "http":
+        return parts.hostname in LOOPBACK
+    return parts.scheme not in BLOCKED_SCHEMES
+
+
+def redirect_matches(uri, registered):
+    if uri in registered:
+        return True
+    # RFC 8252: a native application picks its loopback port at run time.
+    parts = urlsplit(uri)
+    if parts.scheme != "http" or parts.hostname not in LOOPBACK:
+        return False
+    return any((r.scheme, r.hostname, r.path, r.query) == (parts.scheme, parts.hostname, parts.path, parts.query)
+               for r in map(urlsplit, registered))
+
+
 @router.post("/oauth/register")
 async def register(request: Request):
-    # No client-controlled callbacks, logos, names, URLs or DB writes.
+    # Stateless: the signed client ID carries the metadata, so anonymous calls write nothing.
     try:
         data = await request.json()
     except (ValueError, RecursionError):
         return error()
-    if not isinstance(data, dict) or data.get("redirect_uris") != [REDIRECT]:
+    uris = data.get("redirect_uris") if isinstance(data, dict) else None
+    if (not isinstance(uris, list) or not 1 <= len(uris) <= 10
+            or not all(allowed_redirect(uri) for uri in uris) or sum(map(len, uris)) > 1500):
         return error("invalid_redirect_uri")
-    if data.get("token_endpoint_auth_method", "none") != "none":
-        return error("invalid_client_metadata")
-    client = signer("client").dumps(secrets.token_urlsafe(16))
-    return JSONResponse({"client_id": client, "redirect_uris": [REDIRECT],
+    name = data.get("client_name")
+    name = " ".join(name.split())[:80] if isinstance(name, str) else ""
+    client = signer("client").dumps({"n": secrets.token_urlsafe(9), "r": uris, "a": name})
+    # Clients asking for a secret are downgraded to public, as RFC 7591 permits.
+    return JSONResponse({"client_id": client, "client_name": name, "redirect_uris": uris,
                          "token_endpoint_auth_method": "none", "scope": SCOPE,
-                         "grant_types": ["authorization_code"], "response_types": ["code"]},
-                        201, headers=PRIVATE)
+                         "grant_types": ["authorization_code", "refresh_token"],
+                         "response_types": ["code"]}, 201, headers=PRIVATE)
+
+
+def client_info(client_id):
+    """(self-declared name, redirect URIs) or None."""
+    if client_id == CHATGPT_CLIENT:
+        return "ChatGPT", [CHATGPT_REDIRECT]
+    try:
+        data = signer("client").loads(client_id or "")
+    except BadSignature:
+        return None
+    if isinstance(data, str):  # registered during the ChatGPT-only pilot
+        return "ChatGPT", [CHATGPT_REDIRECT]
+    return data["a"], data["r"]
+
+
+def resource_ok(value):
+    # Agents on older MCP revisions omit the parameter; the token is bound to us anyway.
+    return value is None or value.rstrip("/") == resource()
+
+
+def scope_ok(value):
+    scopes = set((value or SCOPE).split())
+    return SCOPE in scopes and scopes <= {SCOPE, "offline_access"}
 
 
 def valid_request(q):
-    try:
-        if q.get("client_id") != CHATGPT_CLIENT:
-            signer("client").loads(q.get("client_id", ""))
-    except BadSignature:
-        return False
-    return (q.get("redirect_uri") == REDIRECT and q.get("response_type") == "code"
-            and q.get("resource") == resource() and q.get("scope", SCOPE) == SCOPE
-            and q.get("code_challenge_method") == "S256"
-            and re.fullmatch(r"[A-Za-z0-9_-]{43}", q.get("code_challenge", ""))
-            and 0 < len(q.get("state", "")) <= 2048)
+    client = client_info(q.get("client_id"))
+    uri = q.get("redirect_uri", "")
+    return bool(client and allowed_redirect(uri) and redirect_matches(uri, client[1])
+                and q.get("response_type") == "code"
+                and resource_ok(q.get("resource")) and scope_ok(q.get("scope"))
+                and q.get("code_challenge_method") == "S256"
+                and re.fullmatch(r"[A-Za-z0-9_-]{43}", q.get("code_challenge", ""))
+                and len(q.get("state", "")) <= 2048)
 
 
 async def browser_session(request):
@@ -116,6 +214,15 @@ async def browser_session(request):
         if session and session.get("is_active") and not session.get("is_preview"):
             return session
     return None
+
+
+def destination(uri):
+    parts = urlsplit(uri)
+    if parts.scheme == "https":
+        return "сайт " + parts.netloc
+    if parts.scheme == "http":
+        return "программа на этом компьютере"
+    return f"приложение {parts.scheme}://"
 
 
 @router.get("/oauth/authorize")
@@ -130,15 +237,21 @@ async def authorize(request: Request):
             <p>Выйдите из режима предпросмотра и <a href="/login" target="_blank"
             rel="noopener noreferrer">войдите в Протоколлер</a> в новой вкладке.</p>
             Затем вернитесь сюда и обновите страницу.</html>""", headers=PRIVATE)
-    ticket = signer("consent").dumps([digest(session["id"]), q["client_id"],
-                                      q["code_challenge"], q["state"]])
+    name = client_info(q["client_id"])[0] or "ИИ-агент"
+    ticket = signer("consent").dumps([digest(session["id"]), q["client_id"], q["redirect_uri"],
+                                      q["code_challenge"], q.get("state", "")])
     return HTMLResponse(f"""<!doctype html><html lang=ru><meta charset=utf-8>
         <meta name="viewport" content="width=device-width,initial-scale=1">
-        <h2>Подключить Протоколлер к ChatGPT?</h2>
+        <h2>Подключить «{html.escape(name)}» к Протоколлеру?</h2>
         <p>Staging · {html.escape(session["email"])}</p>
-        <p>На час разрешить ChatGPT искать доступные вам завершённые встречи,
-        читать протоколы и фрагменты расшифровок. Без записи и изменений.
-        Выход из этого аккаунта прервёт доступ.</p>
+        <p>Доступ получит: <b>{html.escape(destination(q["redirect_uri"]))}</b>.
+        Название агент указал сам, поэтому проверьте этот адрес. Разрешайте,
+        только если вы сами начали подключение.</p>
+        <p>Агент сможет искать доступные вам завершённые встречи, читать протоколы
+        и фрагменты расшифровок. Без записи и изменений.</p>
+        <p>Доступ продлевается, пока агентом пользуются, и отключается после
+        {CONNECTION_DAYS} дней без использования. Отключить его раньше можно
+        в Протоколлере на странице «ИИ-агенты». Выход из аккаунта его не отключает.</p>
         <form method="post" action="/oauth/authorize">
         <input type="hidden" name="ticket" value="{html.escape(ticket)}">
         <button name="decision" value="allow">Разрешить чтение</button>
@@ -162,60 +275,159 @@ async def consent(request: Request):
     session = await browser_session(request)
     data = await form(request)
     try:
-        fingerprint, client, challenge, state = signer("consent").loads(data.get("ticket", ""), max_age=300)
-    except BadSignature:
+        fingerprint, client, redirect, challenge, state = signer("consent").loads(
+            data.get("ticket", ""), max_age=300)
+    except (BadSignature, ValueError):
         return error()
     if not session or fingerprint != digest(session["id"]):
         return error()
-    result = {"iss": issuer(), "state": state}
+    result = {"iss": issuer(), **({"state": state} if state else {})}
     if data.get("decision") != "allow":
         result["error"] = "access_denied"
     else:
         code = secrets.token_urlsafe(32)
         pool = await get_pool()
-        await pool.execute("DELETE FROM mcp_grants WHERE expires_at <= NOW()")
+        await pool.execute("DELETE FROM mcp_access WHERE expires_at <= NOW()")
         await pool.execute("""
-            INSERT INTO mcp_grants (digest, session_id, client_id, audience, challenge, expires_at)
-            VALUES ($1, $2, $3, $4, $5, NOW() + interval '90 seconds')
-        """, digest(code), session["id"], client, resource(), challenge)
+            INSERT INTO mcp_access (user_id, kind, name, client_id, redirect_uri,
+                                    code_digest, challenge, expires_at)
+            VALUES ($1, 'oauth', $2, $3, $4, $5, $6, NOW() + interval '90 seconds')
+        """, session["user_id"], client_info(client)[0] or "ИИ-агент", client, redirect,
+            digest(code), challenge)
         result["code"] = code
-    return RedirectResponse(REDIRECT + "?" + urlencode(result), 303, headers=PRIVATE)
+    joiner = "&" if urlsplit(redirect).query else "?"
+    return RedirectResponse(redirect + joiner + urlencode(result), 303, headers=PRIVATE)
 
 
 @router.post("/oauth/token")
 async def exchange(request: Request):
     data = await form(request)
-    verifier = data.get("code_verifier", "")
-    if (data.get("grant_type") != "authorization_code" or data.get("redirect_uri") != REDIRECT
-            or data.get("resource") != resource() or data.get("scope", SCOPE) != SCOPE
-            or not re.fullmatch(r"[A-Za-z0-9._~-]{43,128}", verifier)):
+    if not resource_ok(data.get("resource")) or not scope_ok(data.get("scope")):
         return error()
-    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
-    token = secrets.token_urlsafe(32)
+    access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
     pool = await get_pool()
-    # Consume exactly once, including when two requests race.
-    valid = await pool.fetchval("""
-        UPDATE mcp_grants g SET digest = $1, challenge = NULL, expires_at = NOW() + interval '1 hour'
-        FROM sessions s JOIN users u ON u.id = s.user_id
-        WHERE g.digest = $2 AND g.challenge = $3 AND g.client_id = $4 AND g.audience = $5
-          AND s.id = g.session_id AND NOT s.is_preview AND u.is_active
-          AND s.expires_at > NOW() AND g.expires_at > NOW() RETURNING TRUE
-    """, digest(token), digest(data.get("code", "")), challenge, data.get("client_id"), resource())
+    if data.get("grant_type") == "authorization_code":
+        verifier = data.get("code_verifier", "")
+        if not re.fullmatch(r"[A-Za-z0-9._~-]{43,128}", verifier):
+            return error()
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+        # Consume exactly once, including when two requests race.
+        valid = await pool.fetchval("""
+            UPDATE mcp_access a
+            SET code_digest = NULL, challenge = NULL, token_digest = $1, refresh_digest = $2,
+                token_expires_at = NOW() + $3 * interval '1 second',
+                expires_at = NOW() + $4 * interval '1 day'
+            FROM users u
+            WHERE a.code_digest = $5 AND a.challenge = $6 AND a.client_id = $7
+              AND ($8::text IS NULL OR a.redirect_uri = $8)
+              AND a.expires_at > NOW() AND u.id = a.user_id AND u.is_active RETURNING TRUE
+        """, digest(access), digest(refresh), ACCESS_SECONDS, CONNECTION_DAYS,
+            digest(data.get("code", "")), challenge, data.get("client_id"), data.get("redirect_uri"))
+    elif data.get("grant_type") == "refresh_token":
+        old = digest(data.get("refresh_token", ""))
+        valid = await pool.fetchval("""
+            UPDATE mcp_access a
+            SET token_digest = $1, refresh_digest = $2, spent_refresh_digest = a.refresh_digest,
+                refreshed_at = NOW(), token_expires_at = NOW() + $3 * interval '1 second',
+                expires_at = NOW() + $4 * interval '1 day'
+            FROM users u
+            WHERE a.refresh_digest = $5 AND a.client_id = $6
+              AND a.expires_at > NOW() AND u.id = a.user_id AND u.is_active RETURNING TRUE
+        """, digest(access), digest(refresh), ACCESS_SECONDS, CONNECTION_DAYS, old, data.get("client_id"))
+        if not valid:
+            # A spent token coming back means it leaked: end the connection. The first
+            # minute is spared because parallel agent processes race to refresh.
+            await pool.execute("""
+                DELETE FROM mcp_access WHERE spent_refresh_digest = $1
+                AND refreshed_at < NOW() - interval '1 minute'
+            """, old)
+    else:
+        return error("unsupported_grant_type")
     if not valid:
         return error("invalid_grant")
-    return JSONResponse({"access_token": token, "token_type": "Bearer", "expires_in": 3600,
-                         "scope": SCOPE}, headers=PRIVATE)
+    return JSONResponse({"access_token": access, "token_type": "Bearer", "expires_in": ACCESS_SECONDS,
+                         "refresh_token": refresh, "scope": SCOPE}, headers=PRIVATE)
 
 
-async def principal(request):
+# ── Connections page: personal tokens and revocation ─────────────────────────
+
+async def list_connections(user_id):
+    pool = await get_pool()
+    return await pool.fetch("""
+        SELECT id, kind, name, created_at, last_used_at, expires_at FROM mcp_access
+        WHERE user_id = $1 AND token_digest IS NOT NULL AND expires_at > NOW()
+        ORDER BY created_at DESC, id DESC
+    """, user_id)
+
+
+async def create_token(user_id, name, days):
+    """The plain token is returned once; only its digest is stored."""
+    token = TOKEN_PREFIX + secrets.token_urlsafe(32)
+    pool = await get_pool()
+    row = await pool.fetchrow("""
+        INSERT INTO mcp_access (user_id, kind, name, token_digest, token_expires_at, expires_at)
+        SELECT $1, 'token', $2, $3, NOW() + $4 * interval '1 day', NOW() + $4 * interval '1 day'
+        WHERE (SELECT count(*) FROM mcp_access
+               WHERE user_id = $1 AND kind = 'token' AND expires_at > NOW()) < $5
+        RETURNING id, kind, name, created_at, last_used_at, expires_at
+    """, user_id, name, digest(token), days, MAX_TOKENS)
+    return (token, row) if row else None
+
+
+async def revoke_connection(user_id, connection_id):
+    pool = await get_pool()
+    return await pool.fetchval(
+        "DELETE FROM mcp_access WHERE id = $1 AND user_id = $2 RETURNING TRUE", connection_id, user_id)
+
+
+# ── Who is calling /mcp ──────────────────────────────────────────────────────
+
+class BadUserToken(Exception):
+    """The gateway is genuine, but the end user it names cannot be trusted."""
+
+
+def service_enabled():
+    token, secret = config.MCP_AGA_TOKEN, config.MCP_AGA_JWT_SECRET
+    return len(token) >= 32 and len(secret) >= 32 and token != secret
+
+
+def service_email(assertion):
+    try:
+        claims = JsonWebToken(["HS256"]).decode(assertion, config.MCP_AGA_JWT_SECRET, claims_options={
+            "iss": {"essential": True, "value": SERVICE_ISSUER},
+            "aud": {"essential": True, "value": resource()},
+            "iat": {"essential": True}, "exp": {"essential": True}, "email": {"essential": True},
+        })
+        claims.validate(leeway=CLOCK_SKEW_SECONDS)
+        lifetime = claims["exp"] - claims["iat"]
+        email = claims["email"].strip().lower()
+    except (JoseError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise BadUserToken(f"{USER_HEADER} rejected: {getattr(exc, 'error', None) or 'malformed token'}") from None
+    if not 0 < lifetime <= SERVICE_JWT_MAX_SECONDS:
+        raise BadUserToken(f"{USER_HEADER} rejected: exp must be at most {SERVICE_JWT_MAX_SECONDS}s after iat")
+    return email
+
+
+async def authenticate(request):
+    """(channel, user), or None without valid credentials.
+
+    channel "aga" may come with user None: no such active account.
+    """
     headers = request.headers.getlist("authorization")
-    match = re.fullmatch(r"Bearer ([A-Za-z0-9_-]{43})", headers[0], re.I) if len(headers) == 1 else None
+    match = re.fullmatch(r"Bearer ([A-Za-z0-9_-]{32,128})", headers[0], re.I) if len(headers) == 1 else None
     if not match:
         return None
     pool = await get_pool()
-    return await pool.fetchrow("""
-        SELECT u.id, u.email FROM mcp_grants g
-        JOIN sessions s ON s.id = g.session_id JOIN users u ON u.id = s.user_id
-        WHERE g.digest = $1 AND g.challenge IS NULL AND g.audience = $2
-          AND g.expires_at > NOW() AND s.expires_at > NOW() AND NOT s.is_preview AND u.is_active
-    """, digest(match[1]), resource())
+    if service_enabled() and hmac.compare_digest(match[1], config.MCP_AGA_TOKEN):
+        assertions = request.headers.getlist(USER_HEADER)
+        if len(assertions) != 1:
+            raise BadUserToken(f"{USER_HEADER} header is required: the service token alone names no user")
+        return "aga", await pool.fetchrow(
+            "SELECT id, email FROM users WHERE email = $1 AND is_active", service_email(assertions[0]))
+    user = await pool.fetchrow("""
+        UPDATE mcp_access a SET last_used_at = NOW() FROM users u
+        WHERE a.token_digest = $1 AND a.token_expires_at > NOW() AND a.expires_at > NOW()
+          AND u.id = a.user_id AND u.is_active
+        RETURNING u.id, u.email, a.kind
+    """, digest(match[1]))
+    return (user["kind"], user) if user else None

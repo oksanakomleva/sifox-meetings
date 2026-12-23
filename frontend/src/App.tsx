@@ -12,6 +12,7 @@ import AdminMeetings from './pages/admin/AdminMeetings'
 import AdminStorage from './pages/admin/AdminStorage'
 import Communications from './pages/admin/Communications'
 import ExtensionTokens from './pages/settings/ExtensionTokens'
+import Agents from './pages/settings/Agents'
 
 function ProtectedLayout() {
   const { user, loading } = useAuth()
@@ -39,6 +40,7 @@ function ProtectedLayout() {
         <Route path="/meetings" element={<Meetings />} />
         <Route path="/meetings/:id" element={<MeetingDetail />} />
         <Route path="/settings/extension" element={<ExtensionTokens />} />
+        {user.mcp_enabled && !user.is_preview && <Route path="/settings/agents" element={<Agents />} />}
         {user.is_admin && (
           <>
             <Route path="/admin/calendars" element={<AdminCalendars />} />

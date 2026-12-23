@@ -291,6 +291,17 @@ export const api = {
     downloadUrl: () => '/api/extension/download',
   },
 
+  // ── AI agents (MCP) ────────────────────────────────────────────────────────────
+  mcp: {
+    connections: () =>
+      request<{ url: string; connections: import('../types').McpConnection[] }>('/mcp/connections'),
+    createToken: (name: string, days: number) =>
+      request<{ token: string; connection: import('../types').McpConnection }>('/mcp/tokens', {
+        method: 'POST', body: JSON.stringify({ name, days }),
+      }),
+    revoke: (id: number) => request<void>(`/mcp/connections/${id}`, { method: 'DELETE' }),
+  },
+
   // ── Chat ──────────────────────────────────────────────────────────────────────
   chat: {
     history: (meetingId?: string) =>
