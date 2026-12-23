@@ -188,8 +188,9 @@ class Config(BaseSettings):
     # (0=left, 1=right). Flip via env if speakers come out swapped.
     MEGAFON_YOU_CHANNEL: int = 0
 
-    # ── MCP gateway "aga" (staging only for now) ──────────────────────────
-    # Both must be set, differ and have 32+ characters; otherwise the channel is off.
+    # ── MCP: meeting search for AI agents (docs/mcp.md) ───────────────────
+    MCP_ENABLED: bool = False
+    # Gateway "aga". Both must be set, differ and have 32+ characters; otherwise the channel is off.
     # The token identifies the gateway; the secret signs the per-user JWT (HS256).
     MCP_AGA_TOKEN: str = ""
     MCP_AGA_JWT_SECRET: str = ""

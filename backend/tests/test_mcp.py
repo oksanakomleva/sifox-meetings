@@ -1,4 +1,4 @@
-"""MCP staging contract; e2e/mcp_local.py exercises actual PostgreSQL permissions."""
+"""MCP contract; e2e/mcp_local.py exercises actual PostgreSQL permissions."""
 import time
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlsplit

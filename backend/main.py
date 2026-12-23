@@ -37,7 +37,7 @@ async def lifespan(app: FastAPI):
     from utils.encryption import validate_encryption_keys
     validate_encryption_keys()
     await init_db(config.DATABASE_URL)
-    if config.APP_ENV == "staging":
+    if config.MCP_ENABLED:
         from auth.mcp import init_grants
         await init_grants()
     if config.ENCRYPTION_ROTATE_ON_START:
@@ -179,7 +179,7 @@ app.include_router(communications_router)
 app.include_router(share_router)
 app.include_router(uploads_router)
 
-if config.APP_ENV == "staging":
+if config.MCP_ENABLED:
     from api.mcp import router as mcp_router
     from auth.mcp import router as mcp_auth_router
     app.add_middleware(

@@ -1,8 +1,9 @@
 # Подключение ИИ-агентов и aga к Протоколлеру (MCP)
 
-Пока работает **только на staging** (`APP_ENV=staging`). На staging своя база, рабочих встреч там нет.
+Включается переменной `MCP_ENABLED=true`, по умолчанию выключено. У стейджа и прода свои базы, секреты и адреса: на стейдже рабочих встреч нет, секреты стейджа в проде не действуют.
 
-- **Адрес:** `https://scintillating-rebirth-staging.up.railway.app/mcp`
+- **Адрес на проде:** `https://sifox-meetings.up.railway.app/mcp`
+- **Адрес на стейдже:** `https://scintillating-rebirth-staging.up.railway.app/mcp`
 - **Транспорт:** Streamable HTTP, JSON-ответы, без сессий и SSE. `GET /mcp` отвечает 405, это нормально.
 - **Инструменты** (только чтение):
   - `search_meetings`: поиск по завершённым встречам. Ищет точное вхождение текста, без учёта словоформ.
@@ -30,14 +31,14 @@ JWT выпускается на сервере aga под каждый запр�
 ```json
 {
   "iss": "aga",
-  "aud": "https://scintillating-rebirth-staging.up.railway.app/mcp",
+  "aud": "https://sifox-meetings.up.railway.app/mcp",
   "email": "ivan@sifox.com",
   "iat": 1766480000,
   "exp": 1766480060
 }
 ```
 
-Все поля обязательны. `exp` не позже чем через 300 секунд после `iat`, допуск на расхождение часов 30 секунд.
+Все поля обязательны. `aud` — адрес MCP той среды, к которой идёт запрос. `exp` не позже чем через 300 секунд после `iat`, допуск на расхождение часов 30 секунд.
 
 ```python
 import time, jwt  # PyJWT
@@ -76,5 +77,5 @@ user_token = jwt.encode(
 ## Для разработчика
 
 - Код: `backend/api/mcp.py`, `backend/auth/mcp.py`, `frontend/src/pages/settings/Agents.tsx`.
-- Таблица `mcp_access` создаётся на старте только в staging. Старая `mcp_grants` больше не используется.
+- Таблица `mcp_access` создаётся на старте при `MCP_ENABLED=true`. Таблица `mcp_grants` осталась на стейдже от пилота и не используется.
 - Тесты: `backend/tests/test_mcp.py`; права на настоящем PostgreSQL — `backend/tests/e2e/mcp_local.py`.
