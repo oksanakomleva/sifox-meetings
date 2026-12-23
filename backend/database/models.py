@@ -170,17 +170,6 @@ async def purge_expired_sessions() -> None:
         await conn.execute("DELETE FROM sessions WHERE expires_at <= NOW()")
 
 
-# ── Browser recorder (extension) ────────────────────────────────────────────────
-
-async def set_meeting_recorder_user(meeting_id: str, user_id: int) -> None:
-    pool = await get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute(
-            "UPDATE meetings SET recorder_user_id = $2, updated_at = NOW() WHERE id = $1",
-            meeting_id, user_id,
-        )
-
-
 # ── Google tokens ──────────────────────────────────────────────────────────────
 
 async def save_google_token(
@@ -1454,6 +1443,80 @@ async def user_can_access_meeting(user_id: int, email: str, meeting_id: str) -> 
         ))
 
 
+async def create_upload_meeting(
+    source_url: str, title: str, start_time: datetime, recorder_user_id: int, status: str,
+) -> str:
+    pool = await get_pool()
+    return str(await pool.fetchval(
+        """
+        INSERT INTO meetings (meeting_url, title, start_time, recorder_user_id, status)
+        VALUES ($1, $2, $3, $4, $5)
+        RETURNING id
+        """,
+        source_url, title, start_time, recorder_user_id, status,
+    ))
+
+
+async def touch_upload(meeting_id: str) -> bool:
+    """Mark an unfinished upload as still receiving data; False if it was cancelled."""
+    pool = await get_pool()
+    return bool(await pool.fetchval(
+        "UPDATE meetings SET updated_at = NOW() WHERE id = $1 RETURNING TRUE",
+        meeting_id,
+    ))
+
+
+async def get_idle_upload_ids(user_id: int, source_url: str, idle_minutes: int) -> list[str]:
+    """The user's own unfinished uploads that stopped receiving data."""
+    pool = await get_pool()
+    rows = await pool.fetch(
+        """
+        SELECT id FROM meetings
+        WHERE recorder_user_id = $1 AND meeting_url = $2 AND status = 'uploading'
+          AND updated_at < NOW() - ($3 * interval '1 minute')
+        """,
+        user_id, source_url, idle_minutes,
+    )
+    return [str(row["id"]) for row in rows]
+
+
+async def delete_unfinished_upload(meeting_id: str, user_id: int) -> bool:
+    pool = await get_pool()
+    return bool(await pool.fetchval(
+        """
+        DELETE FROM meetings
+        WHERE id = $1 AND recorder_user_id = $2 AND status = 'uploading'
+        RETURNING TRUE
+        """,
+        meeting_id, user_id,
+    ))
+
+
+async def set_meeting_audio_size(meeting_id: str, audio_size: int) -> None:
+    pool = await get_pool()
+    await pool.execute(
+        "UPDATE meetings SET audio_size = $2, updated_at = NOW() WHERE id = $1",
+        meeting_id, audio_size,
+    )
+
+
+async def get_recent_uploads(user_id: int, source_url: str) -> list[dict]:
+    """The user's own uploads still being processed or recently failed."""
+    pool = await get_pool()
+    rows = await pool.fetch(
+        """
+        SELECT id, title, status FROM meetings
+        WHERE recorder_user_id = $1 AND meeting_url = $2
+          AND (status IN ('transcribing', 'analyzing')
+               OR (status IN ('error', 'no_show') AND updated_at > NOW() - interval '3 days'))
+        ORDER BY created_at DESC
+        LIMIT 20
+        """,
+        user_id, source_url,
+    )
+    return [dict(row) for row in rows]
+
+
 async def count_active_upload_jobs(user_id: int) -> int:
     """Uploads currently receiving data or waiting in the processing pipeline."""
     pool = await get_pool()
@@ -1490,6 +1553,7 @@ async def get_user_uploaded_audio_bytes(user_id: int) -> int:
             SELECT COALESCE(sum(audio_size), 0)
             FROM meetings
             WHERE recorder_user_id = $1
+              AND status <> 'no_show'  -- their files are deleted
             """,
             user_id,
         ))

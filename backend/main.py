@@ -145,7 +145,7 @@ app.add_middleware(
 )
 app.add_middleware(
     RequestBodyLimitMiddleware,
-    paths={"/api/extension/upload/start"},
+    paths={"/api/extension/upload/start", "/api/uploads/start"},
     max_bytes=32 * 1024,
 )
 
@@ -167,6 +167,7 @@ from api.admin import router as admin_router
 from api.extension import router as extension_router
 from api.communications import router as communications_router
 from api.share import router as share_router
+from api.uploads import router as uploads_router
 
 app.include_router(auth_router)
 app.include_router(gitlab_auth_router)
@@ -176,6 +177,7 @@ app.include_router(admin_router)
 app.include_router(extension_router)
 app.include_router(communications_router)
 app.include_router(share_router)
+app.include_router(uploads_router)
 
 if config.APP_ENV == "staging":
     from api.mcp import router as mcp_router
