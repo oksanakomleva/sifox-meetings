@@ -1444,6 +1444,60 @@ _GUEST_NAME_SELECTORS = (
     "input[type='text']",
 )
 
+_TELEMOST_BROWSER_CONTINUE = re.compile(
+    r"^\s*(?:Продолжить в браузере|Continue in browser)\s*$", re.IGNORECASE
+)
+# The site first tries to launch the native client. Its web launcher can be
+# visible before this path has settled; an early click can be swallowed.
+_TELEMOST_HANDOFF_SETTLE_SEC = 12
+
+
+def _telemost_admission_failure(state: dict, native_handoff: bool) -> str:
+    if state.get("has_waiting_room"):
+        return "Организатор не подтвердил вход из комнаты ожидания"
+    if native_handoff and not state.get("has_visible_prejoin"):
+        return "Телемост открыл переход в приложение; гостевая форма в браузере не появилась"
+    return "Телемост не подтвердил вход в звонок"
+
+
+async def _continue_telemost_in_browser(page) -> bool:
+    """Activate only the explicit browser option, without forcing blocked clicks."""
+    try:
+        controls = page.get_by_role("button", name=_TELEMOST_BROWSER_CONTINUE)
+        for index in range(min(await controls.count(), 3)):
+            control = controls.nth(index)
+            if await control.is_visible():
+                await control.click(timeout=3_000)
+                logger.info("Activated Telemost browser option")
+                return True
+    except Exception as exc:
+        logger.info("Telemost browser option was not actionable: %s", type(exc).__name__)
+    return False
+
+
+class _TelemostBrowserHandoff:
+    """Give the native attempt time to settle, then allow one web retry."""
+
+    def __init__(self, now: float):
+        self.next_click_at = now + _TELEMOST_HANDOFF_SETTLE_SEC
+        self.native_seen = False
+        self.clicks = 0
+
+    def observe(self, event: dict, now: float) -> None:
+        if event.get("url", "").startswith("telemost:"):
+            self.native_seen = True
+            self.next_click_at = max(self.next_click_at, now + _TELEMOST_HANDOFF_SETTLE_SEC)
+
+    async def step(self, page, state: dict, now: float) -> None:
+        if (self.clicks >= 2 or now < self.next_click_at
+                or state.get("has_visible_prejoin") or state.get("has_waiting_room")
+                or state.get("ended") or _is_join_confirmed(state)
+                or any(surface is not page for _, surface in _telemost_join_surfaces(page))):
+            return
+        if await _continue_telemost_in_browser(page):
+            self.clicks += 1
+            self.next_click_at = max(self.next_click_at, time.monotonic() + _TELEMOST_HANDOFF_SETTLE_SEC)
+
 
 def _telemost_join_surfaces(page) -> list[tuple[str, object]]:
     """Return current guest-join DOM surfaces, preferring Telemost 3's iframe.
@@ -1716,9 +1770,10 @@ async def _ensure_prejoin_camera_off(page) -> bool:
     return False
 
 
-async def _fill_guest_name(page, name: str = "Protocaller") -> str | None:
+async def _fill_guest_name(page, name: str = "Protocaller", *, on_surface=None) -> str | None:
     """Fill the visible anonymous name field in either Telemost layout."""
-    for surface_label, surface in _telemost_join_surfaces(page):
+    surfaces = [on_surface] if on_surface is not None else _telemost_join_surfaces(page)
+    for surface_label, surface in surfaces:
         for selector in _GUEST_NAME_SELECTORS:
             try:
                 inputs = surface.locator(selector)
@@ -1726,12 +1781,13 @@ async def _fill_guest_name(page, name: str = "Protocaller") -> str | None:
                     field = inputs.nth(index)
                     if not await field.is_visible(timeout=1_500):
                         continue
-                    await field.fill(name, timeout=3_000)
-                    logger.info(
-                        "Name filled via selector %s on %s",
-                        selector,
-                        surface_label,
-                    )
+                    if await field.input_value(timeout=1_500) != name:
+                        await field.fill(name, timeout=3_000)
+                        logger.info(
+                            "Name filled via selector %s on %s",
+                            selector,
+                            surface_label,
+                        )
                     return f"{surface_label}: {selector}"
             except Exception:
                 continue
@@ -1741,6 +1797,7 @@ async def _fill_guest_name(page, name: str = "Protocaller") -> str | None:
 async def _click_visible_join_button(page, *, retry: bool = False) -> str | None:
     """Click a real visible meeting-join control, never the account Login button."""
     for surface_label, surface in _telemost_join_surfaces(page):
+        prepared = False
         for selector in _JOIN_BUTTON_SELECTORS:
             try:
                 buttons = surface.locator(selector)
@@ -1749,6 +1806,12 @@ async def _click_visible_join_button(page, *, retry: bool = False) -> str | None
                     button = buttons.nth(index)
                     if not await button.is_visible():
                         continue
+                    # Some Telemost guest forms enable Join only after input.
+                    # Prepare the visible form first; the bounded outer loop
+                    # checks again if validation doesn't enable it immediately.
+                    if not prepared:
+                        await _fill_guest_name(page, on_surface=(surface_label, surface))
+                        prepared = True
                     try:
                         if not await button.is_enabled():
                             logger.info(
@@ -1760,12 +1823,6 @@ async def _click_visible_join_button(page, *, retry: bool = False) -> str | None
                         # Old Playwright fakes/builds may not expose is_enabled;
                         # a normal click still provides an actionability check.
                         pass
-                    # The guest iframe can mount after the initial page setup.
-                    # Fill its name only once an actionable Join control exists;
-                    # otherwise an early lookup can miss the form and a later
-                    # successful click admits the recorder as the default Guest.
-                    if not await _fill_guest_name(page):
-                        logger.warning("Could not fill guest name before Telemost join")
                     # Do not force this click.  Telemost 3 can render the button
                     # below onboarding/device overlays; force=True reports
                     # success while the application ignores the blocked action.
@@ -1817,6 +1874,18 @@ async def _join_meeting(
         except Exception as e:
             logger.warning("Screenshot %s failed: %s", name, e)
 
+    # Attach before navigation: the native launch happens automatically and
+    # can precede the very first click on the web page.
+    handoff = _TelemostBrowserHandoff(time.monotonic())
+    handoff_session = None
+    try:
+        handoff_session = await asyncio.wait_for(page.context.new_cdp_session(page), timeout=2)
+        handoff_session.on("Page.frameRequestedNavigation",
+                           lambda event: handoff.observe(event, time.monotonic()))
+        await asyncio.wait_for(handoff_session.send("Page.enable"), timeout=2)
+    except Exception as exc:
+        logger.debug("Telemost handoff diagnostics unavailable: %s", type(exc).__name__)
+
     await _navigate_to_meeting(page, url)
     await page.wait_for_timeout(3000)
     await snap("1-loaded")
@@ -1828,51 +1897,7 @@ async def _join_meeting(
             page_title = f"<unavailable: {type(exc).__name__}>"
         logger.info("Page title: %s", page_title)
 
-    # Fresh anonymous sessions sometimes show an app handoff page first.
-    try:
-        continue_buttons = page.locator(
-            "button:has-text('Продолжить в браузере')"
-        )
-        for index in range(min(await continue_buttons.count(), 3)):
-            button = continue_buttons.nth(index)
-            if await button.is_visible():
-                await button.click(force=True, timeout=3_000)
-                logger.info("Continued to Telemost in browser")
-                await page.wait_for_timeout(1_000)
-                break
-    except Exception:
-        pass
-
-    # Telemost 3 shows a product-onboarding modal above the anonymous join
-    # iframe in every fresh browser profile.  Dismiss it before looking for the
-    # guest name field; otherwise the iframe controls are present but blocked.
-    await _prepare_join_surfaces(page)
-
-    await page.wait_for_timeout(500)
-
-    # Match the Test Speaker flow: camera may now default to ON when Chromium
-    # exposes its fake device. Never blindly toggle; click only an explicit
-    # "turn off camera" action.
-    await _ensure_prejoin_camera_off(page)
-
-    # A delayed popup can still appear while devices initialise.
-    await _prepare_join_surfaces(page)
-
     await snap("2-before-join")
-
-    clicked_selector = await _click_visible_join_button(page)
-
-    if not clicked_selector:
-        logger.warning("Could not find join button")
-        try:
-            buttons = await page.locator("button").all()
-            for b in buttons[:30]:
-                txt = (await b.text_content() or "").strip()
-                aria = await b.get_attribute("aria-label") or ""
-                if txt or aria:
-                    logger.info("  Button: text=%r aria=%r", txt[:50], aria[:50])
-        except Exception:
-            pass
 
     # A successful click is not proof that Telemost admitted the guest. It may
     # publish the participant remotely before its own DOM switches to the call.
@@ -1881,14 +1906,12 @@ async def _join_meeting(
     state: dict = {}
     wait_seconds = _join_wait_seconds(scheduled_start)
     deadline = time.monotonic() + wait_seconds
-    last_click_at = time.monotonic() if clicked_selector else 0.0
+    last_click_at = 0.0
     probe = 0
     waiting_logged = False
     while time.monotonic() < deadline:
         remaining = deadline - time.monotonic()
         await page.wait_for_timeout(min(3_000, max(250, int(remaining * 1_000))))
-        await _prepare_join_surfaces(page)
-        await _dismiss_media_modals(page)
         probe += 1
         try:
             state = await _telemost_call_state(page)
@@ -1908,21 +1931,30 @@ async def _join_meeting(
                 waiting_logged = True
             continue
 
+        if state.get("has_visible_prejoin"):
+            await _prepare_join_surfaces(page)
+            await _dismiss_media_modals(page, exclude_browser_launcher=True)
+            await _ensure_prejoin_camera_off(page)
+
+        await handoff.step(page, state, time.monotonic())
+
         if (
-            time.monotonic() - last_click_at
+            state.get("has_visible_prejoin")
+            and time.monotonic() - last_click_at
             >= max(3, config.TELEMOST_JOIN_RETRY_SEC)
         ):
-            retried = await _click_visible_join_button(page, retry=True)
+            retried = await _click_visible_join_button(page, retry=bool(last_click_at))
             if retried:
                 last_click_at = time.monotonic()
     else:
         await snap("3-join-failed")
-        raise RuntimeError(
-            f"Telemost join was not confirmed after {wait_seconds:.0f}s; "
-            "visible state: "
-            f"{str(state)[:1000]}"
-        )
+        raise RuntimeError(_telemost_admission_failure(state, handoff.native_seen))
 
+    if handoff_session is not None:
+        try:
+            await asyncio.wait_for(handoff_session.detach(), timeout=2)
+        except Exception:
+            pass
     await snap("3-after-join")
     logger.info("Page URL after verified join: %s", page.url)
 
@@ -2132,15 +2164,15 @@ def _mic_control_state(label: str) -> str:
     return "unknown"
 
 
-async def _dismiss_media_modals(page) -> None:
+async def _dismiss_media_modals(page, *, exclude_browser_launcher: bool = False) -> None:
     for selector in [
         "button:has-text('Понятно')",
         "button:has-text('Хорошо')",
-        "button:has-text('Продолжить')",
+        ("button:text-is('Продолжить')" if exclude_browser_launcher else "button:has-text('Продолжить')"),
         "button:has-text('Закрыть')",
         "button:has-text('OK')",
         "button:has-text('Got it')",
-        "button:has-text('Continue')",
+        ("button:text-is('Continue')" if exclude_browser_launcher else "button:has-text('Continue')"),
         "button[aria-label*='Закрыть' i]",
         "button[aria-label*='Close' i]",
     ]:
