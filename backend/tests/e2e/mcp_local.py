@@ -160,6 +160,24 @@ async def scenario(pool):
         assert "meetings" in await call(0, "search_meetings")
         [mine] = await oauth.list_connections(101)
         assert mine["name"] == "token 0" and mine["last_used_at"]
+        # Use extends a token by its own idle period; an expired one stays dead.
+        await pool.execute("""UPDATE mcp_access SET expires_at = NOW() + interval '1 hour',
+                              token_expires_at = NOW() + interval '1 hour' WHERE id = $1""", mine["id"])
+        assert "meetings" in await call(0, "search_meetings")
+        assert await pool.fetchval("""SELECT expires_at > NOW() + interval '29 days'
+            AND expires_at < NOW() + interval '31 days' AND token_expires_at = expires_at
+            FROM mcp_access WHERE id = $1""", mine["id"])
+        idle = await oauth.create_token(101, "idle", 30)
+        await pool.execute("""UPDATE mcp_access SET expires_at = NOW() - interval '1 second',
+                              token_expires_at = NOW() - interval '1 second' WHERE id = $1""", idle[1]["id"])
+        headers[0] = bearer(idle[0])
+        assert await call(0, "search_meetings") == "unauthorized"
+        headers[0] = token_headers[0]
+        if not STAGE:  # tokens made before idle_days existed get it on the next start
+            await pool.execute("ALTER TABLE mcp_access DROP COLUMN idle_days")
+            await oauth.init_grants()
+            assert await pool.fetchval("SELECT idle_days FROM mcp_access WHERE id = $1", mine["id"]) == 30
+            assert "meetings" in await call(0, "search_meetings")
         assert not await oauth.revoke_connection(102, mine["id"])
         assert await oauth.revoke_connection(101, mine["id"])
         assert await call(0, "search_meetings") == "unauthorized"

@@ -80,6 +80,11 @@ async def init_grants():
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             last_used_at TIMESTAMPTZ
         );
+        -- Personal tokens end after this many days without use.
+        ALTER TABLE mcp_access ADD COLUMN IF NOT EXISTS idle_days INTEGER;
+        UPDATE mcp_access
+        SET idle_days = greatest(1, round(extract(epoch FROM expires_at - created_at) / 86400)::int)
+        WHERE kind = 'token' AND idle_days IS NULL;
         CREATE INDEX IF NOT EXISTS mcp_access_user ON mcp_access(user_id);
         CREATE INDEX IF NOT EXISTS mcp_access_spent ON mcp_access(spent_refresh_digest);
     """)
@@ -365,8 +370,8 @@ async def create_token(user_id, name, days):
     token = TOKEN_PREFIX + secrets.token_urlsafe(32)
     pool = await get_pool()
     row = await pool.fetchrow("""
-        INSERT INTO mcp_access (user_id, kind, name, token_digest, token_expires_at, expires_at)
-        SELECT $1, 'token', $2, $3, NOW() + $4 * interval '1 day', NOW() + $4 * interval '1 day'
+        INSERT INTO mcp_access (user_id, kind, name, token_digest, idle_days, token_expires_at, expires_at)
+        SELECT $1, 'token', $2, $3, $4::int, NOW() + $4 * interval '1 day', NOW() + $4 * interval '1 day'
         WHERE (SELECT count(*) FROM mcp_access
                WHERE user_id = $1 AND kind = 'token' AND expires_at > NOW()) < $5
         RETURNING id, kind, name, created_at, last_used_at, expires_at
@@ -424,8 +429,15 @@ async def authenticate(request):
             raise BadUserToken(f"{USER_HEADER} header is required: the service token alone names no user")
         return "aga", await pool.fetchrow(
             "SELECT id, email FROM users WHERE email = $1 AND is_active", service_email(assertions[0]))
+    # Use extends a personal token; OAuth connections are extended by their refresh.
     user = await pool.fetchrow("""
-        UPDATE mcp_access a SET last_used_at = NOW() FROM users u
+        UPDATE mcp_access a
+        SET last_used_at = NOW(),
+            token_expires_at = CASE WHEN a.kind = 'token'
+                THEN NOW() + a.idle_days * interval '1 day' ELSE a.token_expires_at END,
+            expires_at = CASE WHEN a.kind = 'token'
+                THEN NOW() + a.idle_days * interval '1 day' ELSE a.expires_at END
+        FROM users u
         WHERE a.token_digest = $1 AND a.token_expires_at > NOW() AND a.expires_at > NOW()
           AND u.id = a.user_id AND u.is_active
         RETURNING u.id, u.email, a.kind
