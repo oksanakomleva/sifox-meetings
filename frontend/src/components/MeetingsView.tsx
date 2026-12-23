@@ -526,6 +526,11 @@ export default function MeetingsView({
                           <div style={{ fontSize: 'var(--font-size-sm)', color: 'var(--color-text-secondary)' }}>
                             {fmtDateTime(m.start_time)}{m.end_time && <> — {fmtTime(m.end_time)}</>}
                           </div>
+                          {m.status === 'error' && m.error_message && (
+                            <div style={{ color: 'var(--color-error)', fontSize: 'var(--font-size-xs)' }}>
+                              {m.error_message}
+                            </div>
+                          )}
                         </div>
                         <div className="meeting-card-actions" style={{ gap: 10 }}>
                           <StatusBadge status={m.status} />

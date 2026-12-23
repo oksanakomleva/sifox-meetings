@@ -40,6 +40,7 @@ def test_active_meetings_remain_visible_after_two_hours(upcoming_models, is_admi
         f"{prefix}status IN ('joining', 'recording', 'transcribing', 'analyzing') "
         f"OR ({prefix}status = 'pending' AND {prefix}start_time > NOW() - interval '2 hours')"
     ) in sql
+    assert "error_message LIKE 'Подключение: %'" in sql
     if not is_admin:
         assert ") AND ( -- the user is an actual attendee" in sql
 
@@ -51,4 +52,5 @@ def test_scheduled_attendee_can_open_card_but_public_visibility_waits_for_comple
     sql = " ".join(conn.fetchval.call_args.args[0].split())
     assert "m.status IN ('pending', 'joining', 'recording', 'transcribing', 'analyzing', 'done')" in sql
     assert "m.status = 'done' AND m.visible_to_all = TRUE" in sql
+    assert "m.status = 'error' AND m.join_attempts > 0 AND m.error_message LIKE 'Подключение: %'" in sql
     assert "cml.meeting_id = m.id AND $2 = ANY(cml.attendee_emails)" in sql

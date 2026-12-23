@@ -202,6 +202,18 @@ def _find_pids_with_environment(
             values = (child / "environ").read_bytes().split(b"\0")
         except (FileNotFoundError, ProcessLookupError):
             continue
+        except PermissionError:
+            if strict:
+                # The recorder runs unprivileged alongside root and other
+                # services. Verify only processes that could own this browser.
+                try:
+                    status = (child / "status").read_text()
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                uid_line = next((line for line in status.splitlines() if line.startswith("Uid:")), "")
+                if not uid_line or str(os.geteuid()) in uid_line.split()[1:]:
+                    raise
+            continue
         except OSError:
             if strict:
                 raise
@@ -1179,9 +1191,14 @@ async def _record_pipeline(meeting_id: str, owner) -> None:
         _e2e_finish_requested.discard(meeting_id)
         if browser_started and not admitted:
             # Only retry once the first browser demonstrably no longer exists.
-            if not Path("/proc/self/environ").is_file() or await asyncio.to_thread(
-                _find_pids_with_environment, f"PULSE_SINK={sink_name}", strict=True
-            ):
+            try:
+                browser_gone = Path("/proc/self/environ").is_file() and not await asyncio.wait_for(
+                    asyncio.to_thread(_find_pids_with_environment, f"PULSE_SINK={sink_name}", strict=True),
+                    timeout=5,
+                )
+            except (OSError, TimeoutError):
+                browser_gone = False
+            if not browser_gone:
                 raise JoinFailure("Не подтверждён выход первого бота; повтор отключён", False)
 
 

@@ -143,12 +143,19 @@ def _fetch_events_sync(token_row: dict, calendar_ids: list[str], days: int = 7) 
             except Exception:
                 continue
 
+            end_raw = item.get("end", {}).get("dateTime")
+            try:
+                end_dt = datetime.fromisoformat(end_raw) if end_raw else None
+                if end_dt is not None and (end_dt.utcoffset() is None or end_dt <= start_dt):
+                    end_dt = None
+            except (TypeError, ValueError):
+                end_dt = None
+
             events.append({
                 "google_id": item["id"],
                 "title": item.get("summary", "Встреча"),
                 "start": start_dt,
-                "end": (datetime.fromisoformat(item["end"]["dateTime"])
-                        if item.get("end", {}).get("dateTime") else None),
+                "end": end_dt,
                 "url": telemost_url,
                 "calendar_id": cal_id,
                 "attendee_emails": _get_attendee_emails(item),

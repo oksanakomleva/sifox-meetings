@@ -1430,7 +1430,9 @@ async def user_can_access_meeting(user_id: int, email: str, meeting_id: str) -> 
                 FROM meetings m
                 WHERE m.id = $3
                   AND (m.recorder_user_id = $1 OR (
-                    m.status IN ('pending', 'joining', 'recording', 'transcribing', 'analyzing', 'done') AND (
+                    (m.status IN ('pending', 'joining', 'recording', 'transcribing', 'analyzing', 'done')
+                     OR (m.status = 'error' AND m.join_attempts > 0
+                         AND m.error_message LIKE 'Подключение: %')) AND (
                     EXISTS (
                         SELECT 1 FROM meeting_participants mp
                         WHERE mp.meeting_id = m.id AND mp.user_id = $1
@@ -2136,7 +2138,7 @@ async def delete_invitation(invitation_id: int) -> None:
 # ── Weekly meetings (for Dashboard) ──────────────────────────────────────────
 
 async def get_upcoming_meetings_for_user(user_id: int, is_admin: bool) -> list[dict]:
-    """Pending/active meetings visible to this user (for calendar tab)."""
+    """Pending, active and recent failed connections visible in the calendar tab."""
     pool = await get_pool()
     async with pool.acquire() as conn:
         if is_admin:
@@ -2144,10 +2146,13 @@ async def get_upcoming_meetings_for_user(user_id: int, is_admin: bool) -> list[d
                 """
                 SELECT id, title, topic, start_time, end_time, status, meeting_type,
                        meeting_url, assistant_enabled,
-                       assistant_public_info_enabled
+                       assistant_public_info_enabled,
+                       CASE WHEN status = 'error' THEN error_message END AS error_message
                 FROM meetings
                 WHERE (status IN ('joining', 'recording', 'transcribing', 'analyzing')
-                   OR (status = 'pending' AND start_time > NOW() - interval '2 hours'))
+                   OR (status = 'pending' AND start_time > NOW() - interval '2 hours')
+                   OR (status = 'error' AND join_attempts > 0 AND error_message LIKE 'Подключение: %'
+                       AND start_time > NOW() - interval '2 hours'))
                 ORDER BY start_time ASC
                 LIMIT 100
                 """,
@@ -2160,10 +2165,13 @@ async def get_upcoming_meetings_for_user(user_id: int, is_admin: bool) -> list[d
             rows = await conn.fetch(
                 """
                 SELECT DISTINCT m.id, m.title, m.topic, m.start_time, m.end_time,
-                       m.status, m.meeting_type
+                       m.status, m.meeting_type,
+                       CASE WHEN m.status = 'error' THEN m.error_message END AS error_message
                 FROM meetings m
                 WHERE (m.status IN ('joining', 'recording', 'transcribing', 'analyzing')
-                   OR (m.status = 'pending' AND m.start_time > NOW() - interval '2 hours'))
+                   OR (m.status = 'pending' AND m.start_time > NOW() - interval '2 hours')
+                   OR (m.status = 'error' AND m.join_attempts > 0 AND m.error_message LIKE 'Подключение: %'
+                       AND m.start_time > NOW() - interval '2 hours'))
                   AND (
                     -- the user is an actual attendee of the event...
                     EXISTS (SELECT 1 FROM calendar_meeting_links cml
@@ -2173,6 +2181,10 @@ async def get_upcoming_meetings_for_user(user_id: int, is_admin: bool) -> list[d
                                WHERE g.meeting_id = m.id AND g.user_id = $1)
                     -- ...or recorded/uploaded it (parity with "Завершённые").
                     OR m.recorder_user_id = $1
+                    OR (m.status = 'error' AND EXISTS (
+                        SELECT 1 FROM meeting_participants mp
+                        WHERE mp.meeting_id = m.id AND mp.user_id = $1
+                    ))
                   )
                   -- NB: we intentionally do NOT match merely because the event
                   -- came from a calendar this user synced (cml.user_id = $1) —

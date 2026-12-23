@@ -43,6 +43,16 @@ async def run():
             row = await models.get_meeting(mid)
             assert (row["status"], row["join_attempts"], row["error_message"]) == ("error", 2, "Подключение: Нет ответа")
             assert not await models.claim_meeting_for_recording(mid, url)
+            owner_id = await pool.fetchval("INSERT INTO users(email) VALUES ('owner@example.test') RETURNING id")
+            reader_id = await pool.fetchval("INSERT INTO users(email) VALUES ('reader@example.test') RETURNING id")
+            await pool.execute("UPDATE meetings SET visible_to_all=TRUE, recorder_user_id=$2 WHERE id=$1", mid, owner_id)
+            assert await models.user_can_access_meeting(owner_id, "owner@example.test", mid)
+            assert not await models.user_can_access_meeting(reader_id, "reader@example.test", mid)
+            assert not await models.get_upcoming_meetings_for_user(reader_id, False)
+            await pool.execute("INSERT INTO meeting_access_grants(user_id,meeting_id) VALUES ($1,$2)", reader_id, mid)
+            assert await models.user_can_access_meeting(reader_id, "reader@example.test", mid)
+            [visible] = await models.get_upcoming_meetings_for_user(reader_id, False)
+            assert visible["id"] == mid and visible["error_message"] == row["error_message"]
             for mode in ("admitted", "expired", "expired_between_ticks", "recording"):
                 mid = await create()
                 assert await models.claim_meeting_for_recording(mid, url)
@@ -59,7 +69,7 @@ async def run():
                     assert not await models.claim_meeting_for_recording(mid, url)
                     await models.join_recovery_candidates()
                 assert (await models.get_meeting(mid))["status"] == ("recording" if mode == "recording" else "error")
-            print("PASS: concurrent room ownership; 2 attempts maximum; recording, admission and calendar expiry fences")
+            print("PASS: single room owner, bounded retry, calendar expiry and failure visibility for authorized users only")
     finally:
         await admin.execute(f"DROP SCHEMA {schema} CASCADE")
         await admin.close()

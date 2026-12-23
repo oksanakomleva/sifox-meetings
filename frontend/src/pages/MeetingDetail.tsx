@@ -106,6 +106,21 @@ export default function MeetingDetail() {
   }, [id])
 
   useEffect(() => {
+    if (!id || !['pending', 'joining'].includes(meeting?.status ?? '')) return
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout>
+    const refresh = async () => {
+      try {
+        const current = await api.meetings.get(id)
+        if (!cancelled) setMeeting(current)
+      } catch { /* a temporary network error does not invalidate the open card */ }
+      if (!cancelled) timer = setTimeout(refresh, 10000)
+    }
+    timer = setTimeout(refresh, 10000)
+    return () => { cancelled = true; clearTimeout(timer) }
+  }, [id, meeting?.status])
+
+  useEffect(() => {
     if (!id || !user?.is_admin) return
     setLiveQaLoading(true)
     api.admin.liveQa(id)
