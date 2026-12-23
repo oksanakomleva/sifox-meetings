@@ -198,6 +198,7 @@ class Config(BaseSettings):
     # ── E2E Testing ───────────────────────────────────────────────────────
     TEST_API_KEY: str | None = None          # static key for automated E2E tests
     TEST_MEETING_URL: str | None = None      # permanent Telemost room URL
+    STAGING_E2E_ROOM_URL: str = ""           # isolated room for a calendar-free recorder test
 
     @property
     def admin_email_list(self) -> list[str]:

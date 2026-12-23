@@ -686,6 +686,11 @@ async def _record_pipeline(meeting_id: str, owner) -> None:
         return
 
     url = meeting["meeting_url"]
+    direct_e2e = bool(meeting.get("staging_recorder_e2e"))
+    if direct_e2e:
+        from services.staging_recorder_e2e import configured_room
+        if configured_room() != url:
+            raise JoinFailure("Выделенная комната staging для E2E не настроена", False)
     service = _meeting_service(url)
     audio_filename = f"{meeting_id}.wav"
     audio_path = Path(config.AUDIO_DIR) / audio_filename
@@ -704,7 +709,7 @@ async def _record_pipeline(meeting_id: str, owner) -> None:
     browser = None
     pw = None
     live_task: "asyncio.Task | None" = None
-    assistant_enabled = service == "telemost" and config.LIVE_ASSISTANT_ENABLED and (
+    assistant_enabled = not direct_e2e and service == "telemost" and config.LIVE_ASSISTANT_ENABLED and (
         config.LIVE_ASSISTANT_ALL_MEETINGS
         or bool(meeting.get("assistant_enabled"))
     )
@@ -1077,15 +1082,25 @@ async def _record_pipeline(meeting_id: str, owner) -> None:
             nonlocal end_diagnostic
             end_diagnostic = (reason, participants_present)
 
-        had_participants = await _wait_for_meeting_end(
-            page,
-            participants,
-            meeting.get("start_time"),
-            meeting_id=meeting_id,
-            on_end=note_end,
-            service=service,
-            participant_seen_at_join=participant_seen_at_join,
-        )
+        if direct_e2e:
+            from services.staging_recorder_e2e import play_fixture
+            # Enter only after actual admission and a growing WAV. The clip
+            # never goes to the browser's microphone or to other participants.
+            await play_fixture(sink_name)
+            if page.is_closed():
+                raise RuntimeError("Тестовый браузер отключился во время записи")
+            had_participants = True  # missing synthetic speech is an error, not a no-show
+            note_end("e2e_fixture_complete", False)
+        else:
+            had_participants = await _wait_for_meeting_end(
+                page,
+                participants,
+                meeting.get("start_time"),
+                meeting_id=meeting_id,
+                on_end=note_end,
+                service=service,
+                participant_seen_at_join=participant_seen_at_join,
+            )
         if end_diagnostic:
             try:
                 await models.save_recording_end_diagnostic(meeting_id, *end_diagnostic)

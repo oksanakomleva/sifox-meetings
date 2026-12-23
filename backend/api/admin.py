@@ -26,6 +26,48 @@ RealAdminUser = Annotated[dict, Depends(get_admin_user)]
 TestOrAdminUser = AdminUser  # alias kept for clarity in test endpoints
 
 
+@router.post("/test/recorder-e2e", status_code=202)
+async def start_staging_recorder_e2e(caller: TestOrAdminUser):
+    """Run one complete recorder test in the operator-configured staging room."""
+    from services import recorder
+    from services.staging_recorder_e2e import configured_room, fixture_path
+
+    room = configured_room()
+    if room is None:
+        raise HTTPException(404, "Автотест записи на этом сервисе не настроен")
+    if recorder._shutdown_requested or not fixture_path().is_file():
+        raise HTTPException(503, "Рекордер или тестовый аудиофрагмент недоступен")
+    meeting, reused = await models.create_staging_recorder_e2e(room)
+    if meeting is None:
+        raise HTTPException(409, "Тестовая комната уже используется")
+    # The ordinary recording scheduler claims this row on its next tick, with
+    # the same exclusive room lock and retry policy as any other recording.
+    return {"meeting_id": str(meeting["id"]), "status": meeting["status"], "reused": reused}
+
+
+@router.get("/test/recorder-e2e/{meeting_id}")
+async def staging_recorder_e2e_status(meeting_id: uuid.UUID, caller: TestOrAdminUser):
+    from services.staging_recorder_e2e import configured_room
+
+    room = configured_room()
+    if room is None:
+        raise HTTPException(404, "Автотест записи на этом сервисе не настроен")
+    meeting = await models.get_meeting(str(meeting_id))
+    if not meeting or not meeting.get("staging_recorder_e2e") or meeting["meeting_url"] != room:
+        raise HTTPException(404, "Тестовая запись не найдена")
+    status = meeting["status"]
+    return {
+        "meeting_id": str(meeting_id), "status": status,
+        "joined": meeting["join_confirmed"], "attempts": meeting["join_attempts"],
+        "audio_saved": bool(meeting.get("audio_path") and meeting.get("audio_size")),
+        "transcript_saved": bool(meeting.get("transcript")), "protocol_saved": bool(meeting.get("summary")),
+        "error_message": (
+            meeting["error_message"] if (meeting.get("error_message") or "").startswith("Подключение: ")
+            else "Не удалось обработать тестовую запись"
+        ) if status == "error" else None,
+    }
+
+
 @router.get("/encryption-rotation-status")
 async def encryption_rotation_status(admin: AdminUser, response: Response):
     """Staging-only, read-only token counts; never return keys or ciphertext."""

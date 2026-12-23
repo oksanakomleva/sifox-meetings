@@ -679,6 +679,33 @@ async def get_meeting_by_url(meeting_url: str) -> dict[str, Any] | None:
     return dict(row) if row else None
 
 
+async def create_staging_recorder_e2e(room: str) -> tuple[dict | None, bool]:
+    """Reuse an in-flight test, but never attach to a regular meeting."""
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            # Same room creation lock as the manual launch path.
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", room)
+            active = await conn.fetchrow("""
+                SELECT id, status, staging_recorder_e2e
+                FROM meetings
+                WHERE rtrim(split_part(meeting_url, '?', 1), '/') = $1
+                  AND (status IN ('joining', 'recording', 'uploading', 'transcribing', 'analyzing')
+                       OR (status = 'pending' AND start_time BETWEEN NOW() - INTERVAL '30 minutes'
+                                                               AND NOW() + INTERVAL '15 minutes'))
+                ORDER BY staging_recorder_e2e ASC, created_at DESC
+                LIMIT 1
+            """, room)
+            if active:
+                return (dict(active) if active["staging_recorder_e2e"] else None), True
+            row = await conn.fetchrow("""
+                INSERT INTO meetings(meeting_url, title, start_time, scheduled_end, staging_recorder_e2e)
+                VALUES ($1, '[E2E Test] Автопроверка записи', NOW(), NOW() + INTERVAL '13 minutes', TRUE)
+                RETURNING id, status
+            """, room)
+            return dict(row), False
+
+
 async def claim_meeting_for_recording(meeting_id: str, room_url: str) -> bool:
     """
     Atomically claim a pending meeting for recording.
@@ -758,7 +785,7 @@ async def join_recovery_candidates() -> list:
     await pool.execute("""
         UPDATE meetings SET status='error', updated_at=NOW(),
             error_message=COALESCE(error_message,'Не удалось подключиться') || ' — время встречи истекло'
-        WHERE status='pending' AND join_attempts > 0
+        WHERE status='pending' AND (join_attempts > 0 OR staging_recorder_e2e)
           AND NOW() >= COALESCE(scheduled_end, start_time + interval '30 minutes')
     """)
     return await pool.fetch("SELECT id, meeting_url FROM meetings WHERE status='joining' AND join_attempts > 0")
@@ -1763,6 +1790,7 @@ async def get_pending_meetings_to_start(within_minutes: int = 2) -> list[dict]:
               AND m.start_time <= NOW() + ($1 * interval '1 minute')
               AND (m.start_time >= NOW() - interval '30 minutes' OR
                    (m.join_attempts = 1 AND m.scheduled_end > NOW()))
+              AND (NOT m.staging_recorder_e2e OR m.scheduled_end > NOW())
               AND (
                   (m.google_event_id IS NULL
                    AND NOT EXISTS (SELECT 1 FROM calendar_meeting_links l WHERE l.meeting_id = m.id))

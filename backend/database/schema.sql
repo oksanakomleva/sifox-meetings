@@ -114,6 +114,7 @@ ALTER TABLE meetings ADD COLUMN IF NOT EXISTS join_attempts SMALLINT NOT NULL DE
 ALTER TABLE meetings ADD COLUMN IF NOT EXISTS join_confirmed BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE meetings ADD COLUMN IF NOT EXISTS join_browser_started BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE meetings ADD COLUMN IF NOT EXISTS scheduled_end TIMESTAMPTZ;
+ALTER TABLE meetings ADD COLUMN IF NOT EXISTS staging_recorder_e2e BOOLEAN NOT NULL DEFAULT FALSE;
 
 -- Durable deduplication and retry queue for non-blocking incident notifications.
 CREATE TABLE IF NOT EXISTS monitor_alerts (
