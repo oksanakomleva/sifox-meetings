@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import uvicorn
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
@@ -241,14 +241,19 @@ if os.path.exists(_frontend_dist):
     app.mount("/assets", StaticFiles(directory=_frontend_dist / "assets"), name="assets")
 
     @app.get("/{full_path:path}")
-    async def serve_spa(full_path: str):
+    async def serve_spa(full_path: str, request: Request):
+        if not full_path and config.MCP_ENABLED:
+            from auth.mcp import resume
+            if response := await resume(request):
+                return response
         # Serve static files from dist root (SVGs, favicon, etc.) before falling back to SPA
         if full_path:
             candidate = confined_file(_frontend_dist, full_path)
             if candidate is not None:
                 return FileResponse(candidate)
         index = _frontend_dist / "index.html"
-        return FileResponse(index)
+        # Revalidate, or a cached page would hide the redirect above and new releases.
+        return FileResponse(index, headers={"Cache-Control": "no-cache"})
 else:
     @app.get("/")
     async def dev_root():

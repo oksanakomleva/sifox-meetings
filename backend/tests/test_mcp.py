@@ -6,7 +6,8 @@ from uuid import uuid4
 
 import pytest
 from authlib.jose import jwt
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import PlainTextResponse
 from fastapi.testclient import TestClient
 
 from api import mcp
@@ -210,6 +211,45 @@ def test_consent_needs_live_session_and_same_origin(client, pool, monkeypatch):
     query = parse_qs(urlsplit(denied.headers["location"]).query)
     assert query == {"x": ["1"], "iss": [BASE], "state": ["test"], "error": ["access_denied"]}
     pool.execute.assert_not_awaited()
+
+
+def test_sign_in_returns_to_consent(client, monkeypatch):
+    app = client.app
+
+    @app.get("/")
+    async def home(request: Request):
+        return await oauth.resume(request) or PlainTextResponse("home")
+
+    client = TestClient(app, base_url=BASE, follow_redirects=False)
+    get_session = AsyncMock(return_value=None)
+    monkeypatch.setattr(oauth.models, "get_session", get_session, raising=False)
+    params = request_for(client, "https://agent.example/cb?x=1&y=%D1%8B", state='a;b"c, d+e%')
+    assert client.get("/").text == "home"
+    bad = client.get("/oauth/authorize", params={**params, "redirect_uri": "https://evil.example/cb"})
+    assert bad.status_code == 400 and oauth.RETURN_COOKIE not in client.cookies
+
+    signed_out = client.get("/oauth/authorize", params=params)
+    assert (signed_out.status_code, signed_out.headers["location"]) == (303, "/login")
+    assert "HttpOnly" in signed_out.headers["set-cookie"] and "Secure" in signed_out.headers["set-cookie"]
+    assert client.get("/").text == "home"  # still signed out, keep waiting
+
+    session = {"id": "s", "user_id": 1, "email": "tester@example.test", "is_active": True, "is_preview": False}
+    get_session.return_value = session
+    client.cookies.set("session", "s")
+    back = client.get("/")
+    assert back.status_code == 303
+    target = urlsplit(back.headers["location"])
+    assert (target.netloc, target.path) == ("", "/oauth/authorize")
+    assert parse_qs(target.query) == {k: [v] for k, v in params.items()}
+    assert "ticket" in client.get(back.headers["location"]).text
+    assert client.get("/").text == "home"  # used once
+
+    client.cookies.set("preview", "p")
+    page = client.get("/oauth/authorize", params=params)
+    assert page.status_code == 200 and "/api/auth/exit-preview" in page.text
+    assert client.get("/").text == "home"
+    client.cookies.delete("preview")
+    assert client.get("/").status_code == 303
 
 
 def test_preview_cannot_manage_access(client, pool):

@@ -35,6 +35,8 @@ ACCESS_SECONDS = 3600
 CONNECTION_DAYS = 90  # extended by every refresh
 TOKEN_PREFIX = "pcl_"
 MAX_TOKENS = 20
+RETURN_COOKIE = "mcp_return"  # consent request waiting for sign-in
+RETURN_SECONDS = 600
 LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 # Native agents use their own schemes (cursor://, vscode://); these never belong to one.
 BLOCKED_SCHEMES = {"javascript", "data", "vbscript", "file", "blob", "about", "filesystem",
@@ -221,6 +223,35 @@ async def browser_session(request):
     return None
 
 
+def sign_in_first(request):
+    """Send a signed-out user to the login page, remembering this consent request."""
+    if request.cookies.get("preview"):
+        return HTMLResponse("""<!doctype html><html lang=ru><meta charset=utf-8>
+            <meta name="viewport" content="width=device-width,initial-scale=1">
+            <h2>Протоколлер</h2>
+            <p>Сейчас включён режим предпросмотра, в нём подключать агентов нельзя.
+            <a href="/api/auth/exit-preview">Выйти из него и продолжить</a></p></html>""", headers=PRIVATE)
+    return RedirectResponse("/login", 303, headers=PRIVATE)
+
+
+def remember(request, response):
+    query = urlencode(request.query_params.multi_items())
+    if len(query) <= 3800:  # browsers drop cookies over 4 KB; the user then just retries
+        response.set_cookie(RETURN_COOKIE, query, max_age=RETURN_SECONDS, path="/", httponly=True,
+                            samesite="lax", secure=issuer().startswith("https"))
+    return response
+
+
+async def resume(request):
+    """Every sign-in ends at "/": continue the remembered consent request from there."""
+    query = request.cookies.get(RETURN_COOKIE)
+    if not query or not await browser_session(request):
+        return None
+    response = RedirectResponse("/oauth/authorize?" + query, 303, headers=PRIVATE)
+    response.delete_cookie(RETURN_COOKIE, path="/")
+    return response
+
+
 def destination(uri):
     parts = urlsplit(uri)
     if parts.scheme == "https":
@@ -237,12 +268,7 @@ async def authorize(request: Request):
         return error()
     session = await browser_session(request)
     if not session:
-        return HTMLResponse(f"""<!doctype html><html lang=ru><meta charset=utf-8>
-            <h2>Протоколлер</h2>
-            <p>{html.escape(urlsplit(issuer()).netloc)}</p>
-            <p>Выйдите из режима предпросмотра и <a href="/login" target="_blank"
-            rel="noopener noreferrer">войдите в Протоколлер</a> в новой вкладке.</p>
-            Затем вернитесь сюда и обновите страницу.</html>""", headers=PRIVATE)
+        return remember(request, sign_in_first(request))
     name = client_info(q["client_id"])[0] or "ИИ-агент"
     ticket = signer("consent").dumps([digest(session["id"]), q["client_id"], q["redirect_uri"],
                                       q["code_challenge"], q.get("state", "")])
