@@ -23,6 +23,7 @@ except ModuleNotFoundError:  # Minimal local test image does not install web dep
 
     fastapi_stub.HTTPException = HTTPException
     fastapi_stub.UploadFile = UploadFile
+    fastapi_stub.Request = object
     sys.modules["fastapi"] = fastapi_stub
 
 from services import uploads

@@ -91,7 +91,7 @@ export function checkFile(file: File): string {
 /** Keeps the server-side id, so that a failed upload can continue where it stopped. */
 export interface UploadSession { id: string | null }
 
-export async function uploadRecording(file: File, title: string, session: UploadSession, options: {
+export async function uploadRecording(file: File, title: string, startedAt: Date | null, session: UploadSession, options: {
   signal: AbortSignal
   onProgress: (sentBytes: number) => void
   onReconnecting: (active: boolean) => void
@@ -101,6 +101,7 @@ export async function uploadRecording(file: File, title: string, session: Upload
   if (!session.id) {
     const started = await send<{ meeting_id: string }>('POST', '/start', {
       filename: file.name.slice(-300), size_bytes: file.size, title: title.trim(),
+      started_at: startedAt?.toISOString() ?? null,
     }, signal)
     session.id = started.meeting_id
   }
