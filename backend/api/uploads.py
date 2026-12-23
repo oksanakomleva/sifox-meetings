@@ -4,7 +4,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field
 
 from auth.deps import get_current_user
 from services import uploads, web_uploads
@@ -28,6 +28,8 @@ class StartRequest(BaseModel):
     filename: str = Field(min_length=1, max_length=300)
     size_bytes: int = Field(ge=0)
     title: str | None = Field(default=None, max_length=300)
+    # When the meeting took place, with a time zone; by default the upload time.
+    started_at: AwareDatetime | None = None
 
 
 class FinishRequest(BaseModel):
@@ -44,6 +46,7 @@ async def recent_uploads(user: CurrentUser):
 async def start_upload(body: StartRequest, user: Uploader):
     return await web_uploads.start(
         user["user_id"], filename=body.filename, size_bytes=body.size_bytes, title=body.title,
+        started_at=body.started_at,
     )
 
 

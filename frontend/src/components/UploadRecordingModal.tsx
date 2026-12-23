@@ -23,11 +23,17 @@ const field: CSSProperties = {
   background: 'var(--color-surface-2)', color: 'var(--color-text)', fontSize: 'var(--font-size-sm)',
 }
 
+// Value for datetime-local: local time without a zone.
+const localMinute = (date: Date) =>
+  new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16)
+
 const megabytes = (bytes: number) => (bytes / 1024 / 1024).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0)
 
 export default function UploadRecordingModal({ onClose, onUploaded }: Props) {
   const [file, setFile] = useState<File | null>(null)
   const [title, setTitle] = useState('')
+  const [startedAt, setStartedAt] = useState('')
+  const dateInput = useRef<HTMLInputElement>(null)
   const [busy, setBusy] = useState(false)
   const [sent, setSent] = useState(0)
   const [reconnecting, setReconnecting] = useState(false)
@@ -62,11 +68,22 @@ export default function UploadRecordingModal({ onClose, onUploaded }: Props) {
 
   const upload = async () => {
     if (!file) return
+    // A half-filled field has an empty value: without this check the date the
+    // user began to type would be silently replaced by the upload time.
+    if (dateInput.current?.validity.badInput) {
+      setError('Укажите и дату, и время встречи или очистите поле.')
+      return
+    }
+    const meetingStart = startedAt ? new Date(startedAt) : null
+    if (meetingStart && meetingStart.getTime() > Date.now()) {
+      setError('Дата встречи не может быть в будущем.')
+      return
+    }
     const current = new AbortController()
     controller.current = current
     setBusy(true); setError(''); setReconnecting(false)
     try {
-      await uploadRecording(file, title, session.current, {
+      await uploadRecording(file, title, meetingStart, session.current, {
         signal: current.signal, onProgress: setSent, onReconnecting: setReconnecting,
       })
       session.current.id = null
@@ -98,7 +115,8 @@ export default function UploadRecordingModal({ onClose, onUploaded }: Props) {
         {done ? (
           <>
             <div role="status" style={{ color: 'var(--color-success, #16a34a)' }}>
-              ✓ Файл загружен. Готовим расшифровку и протокол: встреча появится в «Завершённых», ждать здесь не нужно.
+              ✓ Файл загружен. Готовим расшифровку и протокол: встреча появится в «Завершённых»
+              {startedAt && ` с датой ${new Date(startedAt).toLocaleDateString('ru-RU')}`}, ждать здесь не нужно.
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
               <button className="btn btn-primary" onClick={onClose}>Понятно</button>
@@ -117,6 +135,17 @@ export default function UploadRecordingModal({ onClose, onUploaded }: Props) {
               <input id="upload-meeting-title" style={field} value={title} maxLength={300} disabled={started}
                 onChange={e => setTitle(e.target.value)}
                 placeholder={file?.name.replace(/\.[^.]+$/, '') || 'Название встречи'} />
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <label htmlFor="upload-meeting-start" style={{ fontSize: 'var(--font-size-xs)', color: 'var(--color-text-secondary)' }}>
+                Дата и время встречи (необязательно)
+              </label>
+              <input id="upload-meeting-start" ref={dateInput} type="datetime-local" style={field} value={startedAt}
+                max={localMinute(new Date())} disabled={started} aria-describedby="upload-meeting-start-hint"
+                onChange={e => { setStartedAt(e.target.value); setError(file ? checkFile(file) : '') }} />
+              <span id="upload-meeting-start-hint" style={{ fontSize: 'var(--font-size-xs)', color: 'var(--color-text-secondary)' }}>
+                Если не указать, встреча получит время загрузки.
+              </span>
             </div>
             {file && started && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 'var(--font-size-sm)' }}>

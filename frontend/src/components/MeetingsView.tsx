@@ -9,8 +9,11 @@ import type { Meeting } from '../types'
 
 const fmtDateTime = (iso: string | null) => {
   if (!iso) return '—'
-  return new Date(iso).toLocaleString('ru-RU', {
+  const date = new Date(iso)
+  return date.toLocaleString('ru-RU', {
     day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit',
+    // An uploaded recording can be of any age.
+    ...(date.getFullYear() !== new Date().getFullYear() && { year: 'numeric' }),
   })
 }
 const fmtTime = (iso: string | null) => {

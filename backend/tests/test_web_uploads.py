@@ -2,6 +2,7 @@
 import asyncio
 import uuid
 from collections import namedtuple
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
 import pytest
@@ -27,7 +28,7 @@ class FakeModels:
     async def create_upload_meeting(self, url, title, start, user_id, status):
         mid = str(uuid.uuid4())
         self.rows[mid] = dict(id=mid, meeting_url=url, title=title, recorder_user_id=user_id,
-                              status=status, error_message=None, audio_size=None)
+                              start_time=start, status=status, error_message=None, audio_size=None)
         return mid
 
     async def get_meeting(self, mid):
@@ -86,8 +87,8 @@ def env(monkeypatch, tmp_path):
         yield client, user, db, tmp_path, process
 
 
-def start(client, name="Встреча.mp4", size=len(MP4), title=None):
-    return client.post("/api/uploads/start", json={"filename": name, "size_bytes": size, "title": title})
+def start(client, name="Встреча.mp4", size=len(MP4), title=None, **extra):
+    return client.post("/api/uploads/start", json={"filename": name, "size_bytes": size, "title": title, **extra})
 
 
 def test_ordinary_user_uploads_in_chunks(env):
@@ -112,6 +113,69 @@ def test_ordinary_user_uploads_in_chunks(env):
     assert db.rows[mid]["audio_size"] == len(MP4)
     assert client.get("/api/uploads").json()["uploads"] == [
         {"id": mid, "title": "Встреча", "processing": True, "error": None}]
+
+
+@pytest.mark.parametrize("sent", ["2026-03-04T23:50:00+04:00", "2026-03-04T19:50:00.000Z"])
+def test_chosen_date_becomes_the_meeting_start_and_survives_resume(env, sent):
+    client, _, db, _, _ = env
+    mid = start(client, started_at=sent).json()["meeting_id"]
+    expected = datetime(2026, 3, 4, 19, 50, tzinfo=timezone.utc)
+    assert db.rows[mid]["start_time"] == expected and db.rows[mid]["start_time"].tzinfo
+    client.post(f"/api/uploads/{mid}/chunk?offset=0", content=MP4[:2000])
+    assert client.get(f"/api/uploads/{mid}/status").json()["offset"] == 2000  # the connection was lost
+    client.post(f"/api/uploads/{mid}/chunk?offset=2000", content=MP4[2000:])
+    assert client.post(f"/api/uploads/{mid}/finish", json={"total_bytes": len(MP4)}).status_code == 202
+    assert db.rows[mid]["start_time"] == expected
+
+
+@pytest.mark.parametrize("extra", [{}, {"started_at": None}])
+def test_without_a_date_the_meeting_starts_at_upload(env, extra):
+    client, _, db, _, _ = env
+    mid = start(client, **extra).json()["meeting_id"]
+    assert abs(datetime.now(timezone.utc) - db.rows[mid]["start_time"]) < timedelta(minutes=1)
+
+
+@pytest.mark.parametrize("value,status,text", [
+    ((datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), 400, "в будущем"),
+    ("0202-03-04T10:00:00Z", 400, "Проверьте дату"),
+    ("2026-03-04T10:00:00", 422, ""),  # no zone: the server would have to guess
+    ("вчера", 422, ""),
+])
+def test_wrong_date_is_rejected(env, value, status, text):
+    client, _, db, _, _ = env
+    response = start(client, started_at=value)
+    assert response.status_code == status and text in str(response.json()["detail"])
+    assert not db.rows
+
+
+def test_slightly_fast_user_clock_is_accepted(env):
+    client, _, db, _, _ = env
+    ahead = datetime.now(timezone.utc) + timedelta(minutes=2)
+    mid = start(client, started_at=ahead.isoformat()).json()["meeting_id"]
+    assert db.rows[mid]["start_time"] <= datetime.now(timezone.utc)
+
+
+def test_end_time_follows_the_recording_not_the_processing():
+    past = datetime(2026, 3, 4, 19, 50, tzinfo=timezone.utc)
+    upload = {"meeting_url": "upload://manual", "start_time": past}
+    assert recorder._uploaded_meeting_end(upload, 1800) == past + timedelta(minutes=30)
+    recent = datetime.now(timezone.utc) - timedelta(minutes=1)
+    assert recorder._uploaded_meeting_end({**upload, "start_time": recent}, 7200) <= datetime.now(timezone.utc)
+    # Unknown length, live and extension recordings keep the previous behaviour.
+    assert recorder._uploaded_meeting_end(upload, None) is None
+    for url in ("extension://browser-recording", "https://telemost.yandex.ru/j/1"):
+        assert recorder._uploaded_meeting_end({**upload, "meeting_url": url}, 1800) is None
+
+
+def test_extension_upload_needs_no_date(env):
+    from api import extension
+    client, user, db, _, _ = env
+    client.app.include_router(extension.router)
+    client.app.dependency_overrides[deps.get_extension_user] = lambda: user
+    for body in ({}, {"started_at": "2026-03-04T10:00:00Z"}):
+        mid = client.post("/api/extension/upload/start", json=body).json()["meeting_id"]
+        assert db.rows[mid]["meeting_url"] == "extension://browser-recording"
+    assert db.rows[mid]["start_time"] == datetime(2026, 3, 4, 10, tzinfo=timezone.utc)
 
 
 def test_another_user_cannot_touch_or_see_an_upload(env):
@@ -282,6 +346,7 @@ def test_admin_multipart_upload_still_works(env):
     response = client.post("/api/admin/recordings/upload", files={"file": ("call.mp3", b"ID3" + b"x" * 3000)})
     assert response.status_code == 202
     mid = response.json()["meeting_id"]
+    assert abs(datetime.now(timezone.utc) - db.rows[mid]["start_time"]) < timedelta(minutes=1)
     assert db.rows[mid]["recorder_user_id"] == 1 and (folder / f"{mid}.mp3").exists()
     process.assert_called_once()
 

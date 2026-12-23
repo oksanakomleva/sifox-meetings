@@ -6,6 +6,7 @@ the new file, and cleanup of uploads abandoned by closing the tab.
 """
 import asyncio
 import shutil
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -62,7 +63,23 @@ async def _discard(meeting_id: str, user_id: int) -> bool:
     return True
 
 
-async def start(user_id: int, *, filename: str, size_bytes: int, title: str | None) -> dict[str, Any]:
+def _meeting_start(started_at: datetime | None) -> str | None:
+    """Check the date chosen by the user; None means "now"."""
+    if started_at is None:
+        return None
+    if started_at.year < 2000:
+        raise HTTPException(400, "Проверьте дату встречи.")
+    now = datetime.now(timezone.utc)
+    # The user's clock may be slightly ahead of the server's.
+    if started_at > now + timedelta(minutes=5):
+        raise HTTPException(400, "Дата встречи не может быть в будущем.")
+    return min(started_at, now).isoformat()
+
+
+async def start(
+    user_id: int, *, filename: str, size_bytes: int, title: str | None,
+    started_at: datetime | None = None,
+) -> dict[str, Any]:
     name = Path(filename)
     if name.suffix.lower() not in uploads.ALLOWED_AUDIO_SUFFIX:
         raise HTTPException(400, "Неподдерживаемый формат файла. Подойдут mp4, m4a, mp3, wav, webm, ogg.")
@@ -70,6 +87,7 @@ async def start(user_id: int, *, filename: str, size_bytes: int, title: str | No
         raise HTTPException(413, "Файл слишком большой (максимум 500 МБ). Загрузите извлечённый звук.")
     if size_bytes < 1000:
         raise HTTPException(400, "Файл пустой")
+    meeting_start = _meeting_start(started_at)
     async with _start_lock:
         for meeting_id in await models.get_idle_upload_ids(
             user_id, uploads.MANUAL_UPLOAD_URL, _IDLE_MINUTES,
@@ -80,7 +98,7 @@ async def start(user_id: int, *, filename: str, size_bytes: int, title: str | No
         return await uploads.start_chunked_upload(
             title=(title or "").strip() or name.stem,
             recorder_user_id=user_id,
-            started_at=None,
+            started_at=meeting_start,
             source_url=uploads.MANUAL_UPLOAD_URL,
         )
 

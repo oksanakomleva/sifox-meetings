@@ -1204,6 +1204,20 @@ async def _record_pipeline(meeting_id: str, owner) -> None:
 
 # ── Shared post-capture pipeline ──────────────────────────────────────────────
 
+def _uploaded_meeting_end(meeting: dict | None, duration_sec: float | None) -> datetime | None:
+    """End of a meeting uploaded as a file: its start plus the recording length.
+
+    The moment processing finished says nothing about a meeting held days ago.
+    """
+    from services.uploads import MANUAL_UPLOAD_URL
+    if not meeting or meeting.get("meeting_url") != MANUAL_UPLOAD_URL:
+        return None
+    start = meeting.get("start_time")
+    if not start or not duration_sec:
+        return None
+    return min(start + timedelta(seconds=duration_sec), datetime.now(timezone.utc))
+
+
 async def transcribe_and_analyze(
     meeting_id: str,
     audio_path: Path,
@@ -1309,7 +1323,9 @@ async def transcribe_and_analyze(
     async with pool.acquire() as conn:
         await conn.execute(
             "UPDATE meetings SET end_time = $1 WHERE id = $2",
-            end_time or datetime.now(timezone.utc), meeting_id,
+            _uploaded_meeting_end(meeting, stt_diagnostics.get("duration_sec"))
+            or end_time or datetime.now(timezone.utc),
+            meeting_id,
         )
 
     logger.info("Meeting %s done", meeting_id[:8])
