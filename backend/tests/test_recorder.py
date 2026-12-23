@@ -823,6 +823,25 @@ class TestTelemostThreeJoin:
         assert not _is_join_confirmed(state)
         assert not shell_button.clicked and not unrelated.clicked
 
+    def test_stacked_guest_onboarding_is_closed_from_the_top(self):
+        top = _JoinElement(hide_on_click=True)
+        covered = _JoinElement(hide_on_click=True)
+        click = covered.click
+
+        async def click_when_uncovered(**kwargs):
+            if not top.clicked:
+                raise TimeoutError("another dialog intercepts pointer events")
+            await click(**kwargs)
+
+        covered.click = click_when_uncovered
+        frame = _JoinSurface(
+            "https://telemost.yandex.ru/private-join/test",
+            selector_elements={recorder._GUEST_ACK_SELECTOR: [covered, top]},
+        )
+        frame.wait_for_timeout = AsyncMock()
+        asyncio.run(recorder._dismiss_guest_acks(frame))
+        assert top.clicked and covered.clicked
+
     @pytest.mark.parametrize("state", [
         {"has_waiting_room": True}, {"ended": True}, {"has_leave": True},
         {"has_join": True, "has_name_input": True},

@@ -1695,7 +1695,7 @@ async def _telemost_call_state(page) -> dict:
     return combined
 
 
-async def _dismiss_join_overlays(page, *, only_guest_ack: bool = False) -> bool:
+async def _dismiss_join_overlays(page) -> bool:
     """Dismiss the bounded chain of Telemost onboarding/media popups.
 
     Telemost 3 currently shows the product tour followed by two consecutive
@@ -1704,17 +1704,16 @@ async def _dismiss_join_overlays(page, *, only_guest_ack: bool = False) -> bool:
     its click never reaches the application.
     """
     dismissed_any = False
-    selectors = (_GUEST_ACK_SELECTOR,) if only_guest_ack else _JOIN_OVERLAY_SELECTORS
     for _ in range(5):
         dismissed_this_pass = False
-        for selector in selectors:
+        for selector in _JOIN_OVERLAY_SELECTORS:
             try:
                 buttons = page.locator(selector)
                 for index in range(min(await buttons.count(), 5)):
                     button = buttons.nth(index)
                     if not await button.is_visible():
                         continue
-                    await button.click(force=not only_guest_ack, timeout=3_000)
+                    await button.click(force=True, timeout=3_000)
                     logger.info("Dismissed Telemost join overlay via %s", selector)
                     await page.wait_for_timeout(500)
                     dismissed_any = True
@@ -1727,6 +1726,30 @@ async def _dismiss_join_overlays(page, *, only_guest_ack: bool = False) -> bool:
         if not dismissed_this_pass:
             break
     return dismissed_any
+
+
+async def _dismiss_guest_acks(surface) -> None:
+    """Close the stacked ``Понятно`` dialogs, topmost first.
+
+    Telemost mounts two identical dialogs exactly on top of each other. The
+    first one in the DOM is covered by the last, so clicking it only times out.
+    """
+    for _ in range(5):
+        buttons = surface.locator(_GUEST_ACK_SELECTOR)
+        for index in reversed(range(min(await buttons.count(), 5))):
+            try:
+                button = buttons.nth(index)
+                if not await button.is_visible():
+                    continue
+                await button.click(timeout=1_000)
+            except Exception as exc:
+                logger.info("Telemost guest onboarding not clickable: %s", type(exc).__name__)
+                continue
+            logger.info("Dismissed Telemost guest onboarding")
+            await surface.wait_for_timeout(500)
+            break
+        else:
+            return
 
 
 async def _probe_telemost_admission(page) -> dict:
@@ -1743,7 +1766,7 @@ async def _probe_telemost_admission(page) -> dict:
         if not any(own.get(key) for key in (
                 "has_join", "has_name_input", "has_waiting_room", "ended",
                 "has_leave", "in_call_signal_count")):
-            await _dismiss_join_overlays(surface, only_guest_ack=True)
+            await _dismiss_guest_acks(surface)
     return await _telemost_call_state(page)
 
 
