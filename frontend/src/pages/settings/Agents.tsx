@@ -88,6 +88,7 @@ export default function Agents() {
           <p style={hintStyle}>
             Добавьте этот адрес в агенте как MCP-сервер (Streamable HTTP). Агент откроет браузер,
             где вы подтвердите доступ. Он увидит только ваши завершённые встречи и ничего не сможет изменить.
+            Доступ продлевается сам, пока агентом пользуются, и отключается после 90 дней простоя.
           </p>
           {url && <CopyRow text={url} />}
         </div>
@@ -98,16 +99,17 @@ export default function Agents() {
             Для агентов без входа через браузер. Укажите тот же адрес и заголовок{' '}
             <code>Authorization: Bearer &lt;токен&gt;</code>. Токен открывает ваши встречи любому,
             у кого он есть, поэтому не передавайте его другим.
+            Токен продлевается сам, пока им пользуются, и отключается после выбранного срока простоя.
           </p>
           <form onSubmit={create} style={{ display: 'flex', gap: 'var(--space-2)', flexWrap: 'wrap' }}>
             <input className="input" style={{ flex: '1 1 220px', width: 'auto' }} value={name} maxLength={80}
               required aria-label="Название токена" placeholder="Название, например n8n"
               onChange={e => setName(e.target.value)} />
-            <select className="input" style={{ width: 'auto' }} value={days} aria-label="Срок действия"
+            <select className="input" style={{ width: 'auto' }} value={days} aria-label="Срок простоя до отключения"
               onChange={e => setDays(Number(e.target.value))}>
-              <option value={30}>30 дней</option>
-              <option value={90}>90 дней</option>
-              <option value={365}>1 год</option>
+              <option value={30}>30 дней простоя</option>
+              <option value={90}>90 дней простоя</option>
+              <option value={365}>1 год простоя</option>
             </select>
             <button className="btn btn-primary" style={{ height: 40 }} disabled={busy || !name.trim()}>
               {busy ? 'Создаём…' : 'Создать токен'}
@@ -137,7 +139,7 @@ export default function Agents() {
                 <div style={{ ...hintStyle, margin: 0 }}>
                   {item.kind === 'token' ? 'Токен' : 'Вход через браузер'}
                   {' · '}{item.last_used_at ? `использован ${day(item.last_used_at)}` : 'ещё не использован'}
-                  {' · '}действует до {day(item.expires_at)}
+                  {' · '}продлевается при использовании, без него отключится {day(item.expires_at)}
                 </div>
               </div>
               <button type="button" className="btn btn-secondary" onClick={() => revoke(item)}>Отключить</button>
