@@ -1593,29 +1593,54 @@ def _join_wait_seconds(
     return min(wait, float(max(30, config.TELEMOST_JOIN_MAX_WAIT_SEC)))
 
 
+# Since 2026-12-24 Telemost draws the guest form and the call inside an open
+# shadow root of the top-level page instead of the private-join iframe.
+# Playwright locators see through it, document.querySelectorAll does not.
+_DEEP_DOM_JS = r"""
+  const roots = [document];
+  for (const root of roots) {
+    for (const e of root.querySelectorAll('*')) if (e.shadowRoot) roots.push(e.shadowRoot);
+  }
+  // The sidebar call widget shows an end-call button before the guest has even
+  // joined, so its controls never describe the state of the call.
+  const deepAll = selector => roots.flatMap(root => [...root.querySelectorAll(selector)])
+    .filter(e => !e.closest("[class*='yamb-call-widget']"));
+  const visible = e => {
+    const r = e.getBoundingClientRect();
+    const s = getComputedStyle(e);
+    if (!(r.width > 0 && r.height > 0) || s.visibility === 'hidden' || s.display === 'none') return false;
+    // Telemost can leave its in-call shell mounted behind the guest form.
+    // A sized Leave button behind that overlay is not visible.
+    const x = r.left + r.width / 2, y = r.top + r.height / 2;
+    let hit = document.elementFromPoint(x, y);
+    while (hit && hit.shadowRoot) {
+      const inner = hit.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    return !!hit && (e === hit || e.contains(hit) || hit.contains(e));
+  };
+  const deepText = () => roots.map(root => root === document
+    ? (document.body.innerText || '')
+    : [...root.children].filter(e => !e.matches('style,script,link'))
+        .map(e => e.innerText || '').join('\n')
+  ).map(text => text.toLowerCase().slice(0, 5000)).join('\n');
+"""
+
+
 async def _telemost_surface_state(surface) -> dict:
     return await surface.evaluate(
-        """() => {
-          const visible = e => {
-            const r = e.getBoundingClientRect();
-            const s = getComputedStyle(e);
-            if (!(r.width > 0 && r.height > 0) || s.visibility === 'hidden' ||
-                s.display === 'none') return false;
-            // Telemost can leave its in-call shell mounted behind the guest
-            // iframe. A sized Leave button behind that overlay is not visible.
-            const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-            return !!hit && (e === hit || e.contains(hit) || hit.contains(e));
-          };
-          const controls = [...document.querySelectorAll("button,[role='button']")]
+        "() => {" + _DEEP_DOM_JS + """
+          const controls = deepAll("button,[role='button']")
             .filter(visible)
             .map(e => (`${e.getAttribute('aria-label') || ''} ` +
               `${e.getAttribute('title') || ''} ${e.textContent || ''}`).toLowerCase())
             .slice(0, 80);
-          const inputs = [...document.querySelectorAll(
+          const inputs = deepAll(
             "input[placeholder*='имя' i],input[placeholder*='name' i]," +
             "input[name='name'],input[type='text']"
-          )].filter(visible);
-          const pageText = (document.body.innerText || '').toLowerCase().slice(0, 5000);
+          ).filter(visible);
+          const pageText = deepText();
           const inCallSignals = [
             controls.some(x => x.includes('участник') || x.includes('participants')),
             controls.some(x => x.includes('открыть чат') || x.includes('open chat')),
@@ -1754,11 +1779,13 @@ async def _dismiss_guest_acks(surface) -> None:
 
 async def _probe_telemost_admission(page) -> dict:
     """Clear guest onboarding that hides the join form, then probe the call."""
-    for label, surface in _telemost_join_surfaces(page):
-        if label != "private-join iframe":
+    surfaces = _telemost_join_surfaces(page)
+    for _label, surface in surfaces:
+        if surface is page and len(surfaces) > 1:
             continue
         # Judge the iframe by its own controls: the page behind it can already
-        # show an end-call button before the guest has joined.
+        # show an end-call button before the guest has joined. Without an
+        # iframe the form is in the page itself, inside its shadow root.
         try:
             own = await _telemost_surface_state(surface)
         except Exception:
@@ -2042,29 +2069,22 @@ def _is_real_name(text: str) -> bool:
     return True
 
 
-_PARTICIPANT_SNAPSHOT_SCRIPT = r"""() => {
-  const visible = e => {
-    const r = e.getBoundingClientRect();
-    const s = getComputedStyle(e);
-    if (!(r.width > 0 && r.height > 0) || s.visibility === 'hidden' || s.display === 'none') return false;
-    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-    return !!hit && (e === hit || e.contains(hit) || hit.contains(e));
-  };
-  // Telemost 3: TextName_* lives inside the private-join iframe even in-call.
+_PARTICIPANT_SNAPSHOT_SCRIPT = "() => {" + _DEEP_DOM_JS + r"""
+  // Telemost 3: TextName_* lives in the call surface (iframe or shadow root).
   // Keep legacy name selectors, but never infer an empty room from no matches.
-  const names = [...document.querySelectorAll(
+  const names = deepAll(
     "span[class*='TextName_'], div[class*='ParticipantName'], " +
     "div[class*='participant-name'], span[class*='participant-name'], " +
     "div[class*='MemberName'], div[data-testid*='participant'] span"
-  )].filter(visible).map(e => (e.getAttribute('title') || e.textContent || '').trim());
-  const buttons = [...document.querySelectorAll('button,[role="button"]')].filter(visible);
+  ).filter(visible).map(e => (e.getAttribute('title') || e.textContent || '').trim());
+  const buttons = deepAll('button,[role="button"]').filter(visible);
   const prejoin = buttons.some(e => e.dataset.testid === 'enter-conference-button' ||
     /^(подключиться|присоединиться|join)$/i.test((e.textContent || '').trim()));
   // Only a visible end-screen heading/alert is strong evidence. Body text
   // might include the same phrase in a participant's chat message.
-  const ended = [...document.querySelectorAll(
+  const ended = deepAll(
     'h1,h2,h3,[role="alert"],[role="dialog"]'
-  )].filter(visible).some(e => /^(?:конференция завершена|встреча завершена|звонок заверш[её]н|(?:the )?meeting has ended|call has ended)[.!]?$/i
+  ).filter(visible).some(e => /^(?:конференция завершена|встреча завершена|звонок заверш[её]н|(?:the )?meeting has ended|call has ended)[.!]?$/i
     .test((e.textContent || '').trim()));
   const counts = [];
   for (const button of buttons) {
@@ -2128,19 +2148,19 @@ async def _get_participant_names(page) -> set[str]:
 
 async def _active_speaker_snapshot(page) -> dict:
     """Read active speakers and distinguish real silence from a broken probe."""
-    script = r"""() => {
-      const visible = e => {
+    script = "() => {" + _DEEP_DOM_JS + r"""
+      const drawn = e => {
         const r = e.getBoundingClientRect();
         const s = getComputedStyle(e);
         return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
       };
       const result = [];
-      const active = document.querySelectorAll(
+      const active = deepAll(
         "[class*='rootStroke'], [class*='speaking'], [class*='Speaking'], " +
         "[class*='activeSpeaker'], [data-speaking='true']"
       );
       for (const node of active) {
-        if (!visible(node)) continue;
+        if (!drawn(node)) continue;
         const nameNode = node.matches("[class*='TextName_'],[data-name]")
           ? node
           : node.querySelector(

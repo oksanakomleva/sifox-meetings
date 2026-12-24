@@ -405,9 +405,9 @@ def test_synthetic_camera_preserves_real_audio_capture():
 
 
 def test_telemost_probes_ignore_controls_covered_by_guest_overlay():
-    import inspect
-    surface_probe = inspect.getsource(recorder._telemost_surface_state)
-    assert "document.elementFromPoint" in surface_probe
+    surface = AsyncMock()
+    asyncio.run(recorder._telemost_surface_state(surface))
+    assert "document.elementFromPoint" in surface.evaluate.await_args.args[0]
     assert "document.elementFromPoint" in recorder._PARTICIPANT_SNAPSHOT_SCRIPT
 
 
@@ -822,6 +822,37 @@ class TestTelemostThreeJoin:
         assert state["has_visible_prejoin"] and state["has_join"] and state["has_name_input"]
         assert not _is_join_confirmed(state)
         assert not shell_button.clicked and not unrelated.clicked
+
+    def test_guest_onboarding_is_dismissed_without_the_iframe(self):
+        """Since 2026-12-24 the form lives in the page itself, in a shadow root."""
+        acknowledgement = _JoinElement(hide_on_click=True)
+        page = _JoinPage(selector_elements={recorder._GUEST_ACK_SELECTOR: [acknowledgement]})
+
+        async def inspect_page(_script):
+            return {"has_join": True, "has_name_input": True} if acknowledgement.clicked else {}
+
+        page.evaluate = inspect_page
+        state = asyncio.run(recorder._probe_telemost_admission(page))
+        assert acknowledgement.clicked
+        assert state["has_visible_prejoin"] and not _is_join_confirmed(state)
+
+    def test_every_call_probe_sees_shadow_roots_and_skips_the_sidebar_widget(self):
+        """A bare document.querySelectorAll finds nothing in Telemost's shadow root."""
+        scripts = []
+        page = _JoinPage()
+
+        async def capture(script):
+            scripts.append(script)
+            return [] if "rootStroke" in script else {}
+
+        page.evaluate = capture
+        asyncio.run(recorder._telemost_surface_state(page))
+        asyncio.run(recorder._participant_snapshot(page))
+        asyncio.run(recorder._active_speaker_snapshot(page))
+        assert len(scripts) == 3
+        for script in scripts:
+            assert "shadowRoot" in script and "yamb-call-widget" in script
+            assert "document.querySelectorAll" not in script
 
     def test_stacked_guest_onboarding_is_closed_from_the_top(self):
         top = _JoinElement(hide_on_click=True)
